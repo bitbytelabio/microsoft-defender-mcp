@@ -221,7 +221,8 @@ pub enum ElicitationResponse {
     AcceptReject,
     Decline,
     Cancel,
-    NoAnswer,
+    /// Accept, but only after the confirmation's request state expired.
+    AcceptAfterExpiry,
 }
 
 pub struct McpProcess {
@@ -232,6 +233,8 @@ pub struct McpProcess {
     pub elicitation_response: ElicitationResponse,
     pub elicitation_messages: Vec<String>,
     stderr_file: Option<PathBuf>,
+    /// Declared in every request's `_meta` (2026-07-28 is stateless).
+    client_capabilities: Value,
 }
 
 impl Drop for McpProcess {
@@ -380,28 +383,16 @@ impl McpProcess {
             elicitation_response: response,
             elicitation_messages: Vec::new(),
             stderr_file: stderr_path,
+            client_capabilities: if with_elicitation {
+                json!({ "elicitation": { "form": {} } })
+            } else {
+                json!({})
+            },
         };
 
-        let capabilities = if with_elicitation {
-            json!({
-                "elicitation": {
-                    "form": {}
-                }
-            })
-        } else {
-            json!({})
-        };
-
-        let init = proc.request(
-            "initialize",
-            json!({
-                "protocolVersion": "2025-06-18",
-                "capabilities": capabilities,
-                "clientInfo": { "name": "integration-test", "version": "0" }
-            }),
-        );
-        assert!(init.get("result").is_some(), "initialize failed: {init}");
-        proc.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        // No `initialize` on 2026-07-28; discover doubles as the startup sync.
+        let disc = proc.request("server/discover", json!({}));
+        assert!(disc.get("result").is_some(), "discover failed: {disc}");
         proc
     }
 
@@ -429,10 +420,22 @@ impl McpProcess {
         stdin.flush().expect("flush request");
     }
 
-    /// Send a JSON-RPC request and return the response with the matching id.
-    pub fn request(&mut self, method: &str, params: Value) -> Value {
+    /// Send a JSON-RPC request with the 2026-07-28 per-request `_meta` and return the response
+    /// with the matching id.
+    pub fn request(&mut self, method: &str, mut params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
+        params
+            .as_object_mut()
+            .expect("params must be a JSON object")
+            .insert(
+                "_meta".to_string(),
+                json!({
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": { "name": "integration-test", "version": "0" },
+                    "io.modelcontextprotocol/clientCapabilities": self.client_capabilities,
+                }),
+            );
         self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
         loop {
             let mut line = String::new();
@@ -441,57 +444,6 @@ impl McpProcess {
             let msg: Value = serde_json::from_str(&line).expect("response is JSON");
             if msg.get("id") == Some(&json!(id)) {
                 return msg;
-            }
-
-            // Server-initiated elicitation request
-            if msg.get("method").and_then(Value::as_str) == Some("elicitation/create") {
-                if let Some(msg_text) = msg.pointer("/params/message").and_then(Value::as_str) {
-                    self.elicitation_messages.push(msg_text.to_string());
-                }
-                let s_id = msg.get("id").cloned().expect("server request id");
-                match self.elicitation_response {
-                    ElicitationResponse::AcceptConfirm => {
-                        self.send(json!({
-                            "jsonrpc": "2.0",
-                            "id": s_id,
-                            "result": {
-                                "action": "accept",
-                                "content": { "confirm": true }
-                            }
-                        }));
-                    }
-                    ElicitationResponse::AcceptReject => {
-                        self.send(json!({
-                            "jsonrpc": "2.0",
-                            "id": s_id,
-                            "result": {
-                                "action": "accept",
-                                "content": { "confirm": false }
-                            }
-                        }));
-                    }
-                    ElicitationResponse::Decline => {
-                        self.send(json!({
-                            "jsonrpc": "2.0",
-                            "id": s_id,
-                            "result": {
-                                "action": "decline"
-                            }
-                        }));
-                    }
-                    ElicitationResponse::Cancel => {
-                        self.send(json!({
-                            "jsonrpc": "2.0",
-                            "id": s_id,
-                            "result": {
-                                "action": "cancel"
-                            }
-                        }));
-                    }
-                    ElicitationResponse::NoAnswer => {
-                        // Do not reply, trigger server elicitation timeout
-                    }
-                }
             }
         }
     }
@@ -516,11 +468,38 @@ impl McpProcess {
             .clone()
     }
 
+    /// `tools/call`, answering an MRTR confirmation (`input_required`) per
+    /// [`Self::elicitation_response`] and returning the retry's response.
     pub fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
-        self.request(
-            "tools/call",
-            json!({ "name": name, "arguments": arguments }),
-        )
+        let params = json!({ "name": name, "arguments": arguments });
+        let resp = self.request("tools/call", params.clone());
+        let result = &resp["result"];
+        if result["resultType"] != "input_required" {
+            return resp;
+        }
+        let Some(confirm) = result.pointer("/inputRequests/confirm") else {
+            return resp;
+        };
+        if let Some(text) = confirm.pointer("/params/message").and_then(Value::as_str) {
+            self.elicitation_messages.push(text.to_string());
+        }
+        let accept = json!({ "action": "accept", "content": { "confirm": true } });
+        let answer = match self.elicitation_response {
+            ElicitationResponse::AcceptConfirm => accept,
+            ElicitationResponse::AcceptReject => {
+                json!({ "action": "accept", "content": { "confirm": false } })
+            }
+            ElicitationResponse::Decline => json!({ "action": "decline" }),
+            ElicitationResponse::Cancel => json!({ "action": "cancel" }),
+            ElicitationResponse::AcceptAfterExpiry => {
+                std::thread::sleep(Duration::from_millis(500));
+                accept
+            }
+        };
+        let mut retry = params;
+        retry["inputResponses"] = json!({ "confirm": answer });
+        retry["requestState"] = result["requestState"].clone();
+        self.request("tools/call", retry)
     }
 
     /// Close stdin and require the server to exit on its own.

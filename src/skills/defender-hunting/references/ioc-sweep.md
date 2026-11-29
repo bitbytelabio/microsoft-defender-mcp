@@ -3,12 +3,13 @@
 ## PURPOSE
 
 Answer "have we seen these indicators?" across endpoints, email and cloud apps, and scope every hit
-to devices, accounts and time. The indicators were parsed and classified by the server (see INPUTS);
-use the ready-made `let` lists as they are.
+to devices, accounts and time. From the `ioc_sweep_skill` prompt, INPUTS and SWEEP QUERY follow
+this playbook: run the query as it is. Without the prompt, put each indicator kind in its own `let`
+list (`let sha256s = dynamic([...]);`) and sweep the tables of the matching kind.
 
 ## WORKFLOW
 
-1. **Sweep.** Run the query in SWEEP QUERY with `defender_hunting` (`action: "run"`). It returns one
+1. **Sweep.** Run the sweep query with `defender_hunting` (`action: "run"`). It returns one
    row per source with hit counts, first and last seen, devices and accounts.
 2. **Drill into each hit source.** For every source with hits, query that table alone for the matching
    rows (`project` Timestamp, DeviceName, AccountName or AccountUpn, the matching column, FileName,

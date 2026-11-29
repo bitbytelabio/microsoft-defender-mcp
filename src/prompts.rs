@@ -1,6 +1,7 @@
 //! Investigation skills, served as MCP prompts.
 //!
-//! Each prompt returns a playbook (markdown in `src/prompts/*.md`) for the agent, with the caller's
+//! Each prompt returns a playbook of the `defender-hunting` skill (`src/skills/defender-hunting/`,
+//! also served through the Skills extension) for the agent, with the caller's
 //! inputs validated and, for indicator sweeps, classified and rendered into ready-to-run KQL `let`
 //! lists. Prompts never call Defender themselves: the agent follows the playbook with the read-only
 //! domain tools (`defender_hunting`, `defender_incidents_alerts`, `defender_machines`, `defender_ti`).
@@ -17,12 +18,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::server::DefenderServer;
-
-const KQL_HUNTING: &str = include_str!("prompts/kql_hunting.md");
-const IOC_SWEEP: &str = include_str!("prompts/ioc_sweep.md");
-const INCIDENT_INVESTIGATION: &str = include_str!("prompts/incident_investigation.md");
-const COMPROMISED_USER: &str = include_str!("prompts/compromised_user.md");
-const PERSISTENCE_HUNT: &str = include_str!("prompts/persistence_hunt.md");
+use crate::skills::{COMPROMISED_USER, INCIDENT_INVESTIGATION, IOC_SWEEP, KQL, PERSISTENCE};
 
 /// Default and maximum look-back (advanced hunting keeps 30 days).
 const DEFAULT_LOOKBACK: &str = "7d";
@@ -70,7 +66,7 @@ pub struct PersistenceHuntArgs {
 impl DefenderServer {
     #[prompt(
         name = "kql_hunting_skill",
-        description = "Write and run Defender XDR advanced hunting (KQL) queries well: workflow, table cheat sheet, performance and correctness rules, examples, and how to pivot to the other Defender tools. Optional: goal."
+        description = "Write and run Defender XDR advanced hunting (KQL) well: the tool's actions, query policy, row bounds, tables, hunting shapes, performance rules and Defender pitfalls. Optional: goal."
     )]
     pub async fn kql_hunting_skill(
         &self,
@@ -80,7 +76,7 @@ impl DefenderServer {
         if let Some(goal) = non_empty(args.goal) {
             inputs.push(("Hunting goal", free_text("goal", &goal)?));
         }
-        Ok(render(KQL_HUNTING, &inputs, None))
+        Ok(render(KQL, &inputs, None))
     }
 
     #[prompt(
@@ -165,7 +161,7 @@ impl DefenderServer {
         Parameters(args): Parameters<PersistenceHuntArgs>,
     ) -> Result<Vec<PromptMessage>, McpError> {
         let lookback = lookback(args.lookback)?;
-        let mut body = PERSISTENCE_HUNT.replace("<lookback>", &lookback);
+        let mut body = PERSISTENCE.replace("<lookback>", &lookback);
         let mut inputs = vec![("Look-back", lookback)];
         match non_empty(args.device) {
             Some(device) => {

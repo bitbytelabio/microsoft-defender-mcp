@@ -1,14 +1,21 @@
-//! Human confirmation for destructive actions through MCP form elicitation.
+//! Human confirmation for destructive actions through MCP form elicitation, carried by MRTR
+//! (`input_required` results and `tools/call` retries) on protocol 2026-07-28.
 //!
 //! Enforces FR-033 before any destructive action is sent to upstream APIs.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::audit::{AuditTarget, ConfirmationOutcome};
 use crate::auth::IdentitySnapshot;
 use crate::constants::ELICITATION_TIMEOUT_SECS;
-use rmcp::service::ElicitationMode;
+use rmcp::model::{
+    ClientCapabilities, ElicitRequest, ElicitRequestParams, ElicitResult, InputRequest,
+    InputRequests, InputRequiredResult, InputResponses, RequestStateCodec, SealOptions,
+};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 /// Truncate a text value to `max_chars` Unicode characters, appending an ellipsis if truncated.
 pub fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
@@ -119,51 +126,187 @@ pub fn map_elicitation_result<E: std::fmt::Display>(
     }
 }
 
-/// Pure helper to check elicitation capability.
-pub fn check_elicitation_mode_supported(
-    modes: &std::collections::HashSet<ElicitationMode>,
-) -> bool {
-    modes.contains(&ElicitationMode::Form)
+/// Key of the confirmation in `inputRequests` and `inputResponses`.
+pub const CONFIRM_INPUT_KEY: &str = "confirm";
+
+/// The MRTR fields of the `tools/call` being served. `DefenderServer::call_tool` stores it in the
+/// request context's extensions; a context without it is a first round.
+#[derive(Clone, Debug, Default)]
+pub struct ToolRound {
+    pub request_state: Option<String>,
+    pub input_responses: Option<InputResponses>,
+    /// SHA-256 of the call's raw `arguments`, so the state covers every argument sent upstream,
+    /// not only the audited summary.
+    pub arguments_digest: Vec<u8>,
 }
 
-/// Requests human confirmation from the client peer via MCP Form Elicitation.
-pub async fn request_confirmation(
-    peer: &rmcp::Peer<rmcp::RoleServer>,
+impl ToolRound {
+    /// The MRTR fields and argument digest of one `tools/call`.
+    pub fn new(
+        arguments: Option<&serde_json::Map<String, Value>>,
+        request_state: Option<String>,
+        input_responses: Option<InputResponses>,
+    ) -> Self {
+        let bytes = serde_json::to_vec(&arguments).expect("JSON values always serialize");
+        Self {
+            request_state,
+            input_responses,
+            arguments_digest: Sha256::digest(&bytes).to_vec(),
+        }
+    }
+}
+
+/// What the confirmation step decided.
+#[derive(Debug)]
+pub enum Confirmation {
+    /// Ask the human: return this to the client; its retry carries the answer.
+    Ask(InputRequiredResult),
+    /// Final for this attempt.
+    Decided(ConfirmationOutcome),
+}
+
+// One key per process: over HTTP the server is built per request, so the key cannot live on
+// `DefenderServer`. A restart invalidates pending confirmations.
+static STATE_CODEC: LazyLock<RequestStateCodec> = LazyLock::new(|| {
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key).expect("getrandom must succeed");
+    RequestStateCodec::try_new(key.to_vec())
+        .expect("a 32-byte key meets the codec's minimum length")
+});
+
+const NONCE_LEN: usize = 16;
+
+// Nonces of states already redeemed, with the time of redemption: a state confirms one call.
+// Per process, like the key; entries are dropped once the state they came from has expired.
+static REDEEMED: LazyLock<Mutex<HashMap<[u8; NONCE_LEN], Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Records `nonce` as redeemed; false when it was redeemed before or is not a nonce of ours.
+fn redeem(nonce: &[u8]) -> bool {
+    let Ok(nonce) = <[u8; NONCE_LEN]>::try_from(nonce) else {
+        return false;
+    };
+    let now = Instant::now();
+    let ttl = elicitation_timeout();
+    let mut redeemed = REDEEMED.lock().unwrap_or_else(PoisonError::into_inner);
+    redeemed.retain(|_, at| now.duration_since(*at) < ttl);
+    redeemed.insert(nonce, now).is_none()
+}
+
+/// Whether the client declared form elicitation: an `elicitation` object with `form`, or with
+/// neither `form` nor `url` (the pre-mode shape, which means form).
+pub fn form_elicitation_supported(caps: Option<&ClientCapabilities>) -> bool {
+    match caps.and_then(|c| c.elicitation.as_ref()) {
+        Some(e) => e.form.is_some() || e.url.is_none(),
+        None => false,
+    }
+}
+
+/// Binds a request state to one attempt: the tool call's arguments and the acting identity.
+fn binding(
+    arguments_digest: &[u8],
     tool: &str,
     action: &str,
     parameters: &serde_json::Map<String, Value>,
     targets: &[AuditTarget],
     justification: &str,
     identity: &IdentitySnapshot,
-) -> ConfirmationOutcome {
-    if !check_elicitation_mode_supported(&peer.supported_elicitation_modes()) {
-        return ConfirmationOutcome::Unavailable;
+) -> Vec<u8> {
+    let bound = serde_json::json!({
+        "arguments": format!("{arguments_digest:02x?}"),
+        "tool": tool,
+        "action": action,
+        "parameters": parameters,
+        "targets": targets,
+        "justification": justification,
+        "identity": identity.display_prompt(),
+    });
+    let bytes = serde_json::to_vec(&bound).expect("JSON values always serialize");
+    Sha256::digest(&bytes).to_vec()
+}
+
+/// Human confirmation of a destructive action through an MRTR form elicitation.
+///
+/// The first round returns [`Confirmation::Ask`]: an `input_required` result with the form and a
+/// sealed `requestState` bound to these arguments, valid for [`elicitation_timeout`] and for one
+/// retry. The retry carries the answer; a state that does not open (forged, expired, from another
+/// attempt or for other arguments), a state already redeemed, or a missing or malformed answer is
+/// a decline.
+#[allow(clippy::too_many_arguments)]
+pub fn confirm(
+    caps: Option<&ClientCapabilities>,
+    round: &ToolRound,
+    tool: &str,
+    action: &str,
+    parameters: &serde_json::Map<String, Value>,
+    targets: &[AuditTarget],
+    justification: &str,
+    identity: &IdentitySnapshot,
+) -> Confirmation {
+    if !form_elicitation_supported(caps) {
+        return Confirmation::Decided(ConfirmationOutcome::Unavailable);
     }
+    let bound = binding(
+        &round.arguments_digest,
+        tool,
+        action,
+        parameters,
+        targets,
+        justification,
+        identity,
+    );
 
-    let message =
-        build_confirmation_message(tool, action, parameters, targets, justification, identity);
-    let requested_schema = confirmation_schema();
-    let timeout = elicitation_timeout();
-
-    let params = rmcp::model::ElicitRequestParams::FormElicitationParams {
-        meta: None,
-        message,
-        requested_schema,
+    let Some(state) = round.request_state.as_deref() else {
+        let message =
+            build_confirmation_message(tool, action, parameters, targets, justification, identity);
+        let request = InputRequest::Elicitation(ElicitRequest::new(
+            ElicitRequestParams::FormElicitationParams {
+                meta: None,
+                message,
+                requested_schema: confirmation_schema(),
+            },
+        ));
+        let mut nonce = [0u8; NONCE_LEN];
+        getrandom::fill(&mut nonce).expect("getrandom must succeed");
+        let state = STATE_CODEC.seal_with(
+            &nonce,
+            &SealOptions::new()
+                .associated_data(&bound)
+                .ttl(elicitation_timeout()),
+        );
+        let requests = InputRequests::from([(CONFIRM_INPUT_KEY.to_string(), request)]);
+        return Confirmation::Ask(InputRequiredResult::new(Some(requests), Some(state)));
     };
 
-    let result = peer
-        .create_elicitation_with_timeout(params, Some(timeout))
-        .await;
-    map_elicitation_result(result)
+    let nonce = match STATE_CODEC.open_with(state, &bound) {
+        Ok(nonce) => nonce,
+        Err(e) => {
+            tracing::warn!(error = %e, "confirmation request state rejected");
+            return Confirmation::Decided(ConfirmationOutcome::Declined);
+        }
+    };
+    if !redeem(&nonce) {
+        tracing::warn!("confirmation request state replayed");
+        return Confirmation::Decided(ConfirmationOutcome::Declined);
+    }
+
+    let answer = round
+        .input_responses
+        .as_ref()
+        .and_then(|r| r.get(CONFIRM_INPUT_KEY))
+        .ok_or("no confirmation answer")
+        .and_then(|v| {
+            serde_json::from_value::<ElicitResult>(v.clone())
+                .map_err(|_| "malformed confirmation answer")
+        });
+    Confirmation::Decided(map_elicitation_result(answer))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rmcp::model::{ElicitResult, ElicitationAction};
-    use rmcp::service::ElicitationMode;
     use serde_json::json;
-    use std::collections::HashSet;
 
     #[test]
     fn test_truncate_ellipsis() {
@@ -230,18 +373,6 @@ mod tests {
     }
 
     #[test]
-    fn test_capability_check_pure() {
-        let mut modes = HashSet::new();
-        assert!(!check_elicitation_mode_supported(&modes));
-
-        modes.insert(ElicitationMode::Url);
-        assert!(!check_elicitation_mode_supported(&modes));
-
-        modes.insert(ElicitationMode::Form);
-        assert!(check_elicitation_mode_supported(&modes));
-    }
-
-    #[test]
     fn test_confirmation_message_formatting() {
         let mut params = serde_json::Map::new();
         params.insert("isolation_type".to_string(), json!("Full"));
@@ -264,5 +395,192 @@ mod tests {
         assert!(msg.contains("Targets: 1a2b3c4d5e6f"));
         assert!(msg.contains("Reason:  Ransomware containment justification"));
         assert!(msg.contains("Acting as: application 00000000-0000-0000-0000-000000000001 (app)"));
+    }
+
+    fn caps(v: Value) -> ClientCapabilities {
+        serde_json::from_value(v).expect("client capabilities JSON")
+    }
+
+    #[test]
+    fn test_form_elicitation_supported() {
+        assert!(!form_elicitation_supported(None));
+        assert!(!form_elicitation_supported(Some(&caps(json!({})))));
+        assert!(form_elicitation_supported(Some(&caps(
+            json!({"elicitation": {}})
+        ))));
+        assert!(form_elicitation_supported(Some(&caps(
+            json!({"elicitation": {"form": {}}})
+        ))));
+        assert!(!form_elicitation_supported(Some(&caps(
+            json!({"elicitation": {"url": {}}})
+        ))));
+    }
+
+    struct Attempt {
+        parameters: serde_json::Map<String, Value>,
+        targets: Vec<AuditTarget>,
+        identity: IdentitySnapshot,
+        caps: ClientCapabilities,
+    }
+
+    impl Attempt {
+        fn new() -> Self {
+            let mut parameters = serde_json::Map::new();
+            parameters.insert("isolation_type".to_string(), json!("Full"));
+            Self {
+                parameters,
+                targets: vec![AuditTarget::machine_id("1a2b3c4d5e6f")],
+                identity: IdentitySnapshot::App {
+                    client_id: "00000000-0000-0000-0000-000000000001".to_string(),
+                },
+                caps: caps(json!({"elicitation": {"form": {}}})),
+            }
+        }
+
+        fn confirm(&self, round: &ToolRound, justification: &str) -> Confirmation {
+            confirm(
+                Some(&self.caps),
+                round,
+                "defender_device_response",
+                "isolate",
+                &self.parameters,
+                &self.targets,
+                justification,
+                &self.identity,
+            )
+        }
+
+        /// Round one: the state the server handed out.
+        fn ask(&self) -> String {
+            let Confirmation::Ask(input) = self.confirm(&ToolRound::default(), REASON) else {
+                panic!("first round must ask the human");
+            };
+            let wire = serde_json::to_value(&input).expect("serializable");
+            assert_eq!(
+                wire["inputRequests"][CONFIRM_INPUT_KEY]["method"], "elicitation/create",
+                "{wire}"
+            );
+            let state = wire["requestState"].as_str().expect("requestState");
+            assert!(!state.is_empty(), "{wire}");
+            state.to_string()
+        }
+    }
+
+    const REASON: &str = "Ransomware containment justification";
+
+    fn decided(c: Confirmation) -> ConfirmationOutcome {
+        match c {
+            Confirmation::Decided(o) => o,
+            Confirmation::Ask(_) => panic!("expected a decision, got another question"),
+        }
+    }
+
+    fn accept() -> Option<InputResponses> {
+        Some(InputResponses::from([(
+            CONFIRM_INPUT_KEY.to_string(),
+            json!({"action": "accept", "content": {"confirm": true}}),
+        )]))
+    }
+
+    #[test]
+    fn test_confirm_round_trip_accepts() {
+        let a = Attempt::new();
+        let state = a.ask();
+        let round = ToolRound {
+            request_state: Some(state),
+            input_responses: accept(),
+            ..Default::default()
+        };
+        assert_eq!(
+            decided(a.confirm(&round, REASON)),
+            ConfirmationOutcome::Accepted
+        );
+    }
+
+    #[test]
+    fn test_confirm_state_bound_to_the_justification() {
+        let a = Attempt::new();
+        let round = ToolRound {
+            request_state: Some(a.ask()),
+            input_responses: accept(),
+            ..Default::default()
+        };
+        assert_eq!(
+            decided(a.confirm(&round, "Another justification text")),
+            ConfirmationOutcome::Declined
+        );
+    }
+
+    #[test]
+    fn test_confirm_state_is_single_use() {
+        let a = Attempt::new();
+        let round = ToolRound {
+            request_state: Some(a.ask()),
+            input_responses: accept(),
+            ..Default::default()
+        };
+        assert_eq!(
+            decided(a.confirm(&round, REASON)),
+            ConfirmationOutcome::Accepted
+        );
+        assert_eq!(
+            decided(a.confirm(&round, REASON)),
+            ConfirmationOutcome::Declined,
+            "a replayed state must not confirm a second call"
+        );
+    }
+
+    #[test]
+    fn test_confirm_state_bound_to_the_raw_arguments() {
+        let a = Attempt::new();
+        let round = ToolRound {
+            request_state: Some(a.ask()),
+            input_responses: accept(),
+            arguments_digest: vec![1; 32],
+        };
+        assert_eq!(
+            decided(a.confirm(&round, REASON)),
+            ConfirmationOutcome::Declined
+        );
+    }
+
+    #[test]
+    fn test_confirm_without_answer_or_with_bad_state_declines() {
+        let a = Attempt::new();
+        let no_answer = ToolRound {
+            request_state: Some(a.ask()),
+            input_responses: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            decided(a.confirm(&no_answer, REASON)),
+            ConfirmationOutcome::Declined
+        );
+        let garbage = ToolRound {
+            request_state: Some("garbage".to_string()),
+            input_responses: accept(),
+            ..Default::default()
+        };
+        assert_eq!(
+            decided(a.confirm(&garbage, REASON)),
+            ConfirmationOutcome::Declined
+        );
+    }
+
+    #[test]
+    fn test_confirm_without_form_elicitation_is_unavailable() {
+        let outcome = confirm(
+            None,
+            &ToolRound::default(),
+            "defender_device_response",
+            "isolate",
+            &serde_json::Map::new(),
+            &[],
+            REASON,
+            &IdentitySnapshot::App {
+                client_id: "c".to_string(),
+            },
+        );
+        assert_eq!(decided(outcome), ConfirmationOutcome::Unavailable);
     }
 }

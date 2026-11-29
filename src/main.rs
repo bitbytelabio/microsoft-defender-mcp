@@ -177,8 +177,11 @@ async fn run_http(
     let bind_addr = config.bind_address.clone();
     let ct = tokio_util::sync::CancellationToken::new();
 
-    let mut http_config =
-        StreamableHttpServerConfig::default().with_cancellation_token(ct.child_token());
+    let mut http_config = StreamableHttpServerConfig::default()
+        .with_cancellation_token(ct.child_token())
+        .with_legacy_session_mode(false)
+        .with_stateless_protocol_metadata_required(true)
+        .with_json_response(true);
     if allowed_hosts.iter().any(|h| h == "*") {
         tracing::warn!("Host header check disabled (--allowed-hosts '*')");
         http_config = http_config.disable_allowed_hosts();
@@ -187,7 +190,7 @@ async fn run_http(
         http_config = http_config.with_allowed_hosts(allowed_hosts);
     }
 
-    // One server per HTTP session; Advanced Hunting schemas are cached for all of them.
+    // One server per request (stateless 2026-07-28); Advanced Hunting schemas are cached for all of them.
     let schema_cache = SchemaCache::default();
     let service = StreamableHttpService::new(
         move || {

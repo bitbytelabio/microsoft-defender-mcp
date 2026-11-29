@@ -198,7 +198,7 @@ async fn test_confirm_cancelled_returns_not_confirmed_and_zero_hits() {
 }
 
 #[tokio::test]
-async fn test_confirm_timeout_returns_not_confirmed_and_zero_hits() {
+async fn test_confirm_expired_request_state_returns_not_confirmed_and_zero_hits() {
     let mock = spawn_mock(create_upstream_app()).await;
     let scratch = ScratchDir::new("confirm-timeout");
     let audit_file = scratch.0.join("audit.jsonl");
@@ -214,7 +214,7 @@ async fn test_confirm_timeout_returns_not_confirmed_and_zero_hits() {
             ("DEFENDER_AUTHORITY_BASE_URL", &mock.base_url),
             ("DEFENDER_TEST_ELICITATION_TIMEOUT_MS", "200"),
         ],
-        ElicitationResponse::NoAnswer,
+        ElicitationResponse::AcceptAfterExpiry,
     );
 
     let res = proc.call_tool("defender_response", collect_args());
@@ -227,6 +227,77 @@ async fn test_confirm_timeout_returns_not_confirmed_and_zero_hits() {
     mock.assert_hits(
         &format!("/api/machines/{MACHINE}/collectInvestigationPackage"),
         0,
+    );
+    assert!(proc.shutdown().success());
+}
+
+#[tokio::test]
+async fn test_confirm_state_is_bound_to_the_arguments() {
+    let mock = spawn_mock(create_upstream_app()).await;
+    let scratch = ScratchDir::new("confirm-binding");
+    let audit_file = scratch.0.join("audit.jsonl");
+
+    let mut proc = McpProcess::initialize_with_elicitation(
+        &[
+            "--enable-live-response",
+            "--audit-log",
+            audit_file.to_str().unwrap(),
+        ],
+        &[
+            ("DEFENDER_ENDPOINT_BASE_URL", &mock.base_url),
+            ("DEFENDER_AUTHORITY_BASE_URL", &mock.base_url),
+        ],
+        ElicitationResponse::AcceptConfirm,
+    );
+
+    let first = proc.request(
+        "tools/call",
+        json!({ "name": "defender_response", "arguments": collect_args() }),
+    );
+    assert_eq!(first["result"]["resultType"], "input_required", "{first}");
+    let state = first["result"]["requestState"].clone();
+    assert!(state.is_string(), "{first}");
+
+    // The approved state, replayed with different arguments, must not run them.
+    let mut args = collect_args();
+    args["comment"] = json!("A different justification text");
+    let retry = proc.request(
+        "tools/call",
+        json!({
+            "name": "defender_response",
+            "arguments": args,
+            "inputResponses": { "confirm": { "action": "accept", "content": { "confirm": true } } },
+            "requestState": state,
+        }),
+    );
+    assert_eq!(
+        retry["result"]["structuredContent"]["code"],
+        json!("not_confirmed"),
+        "{retry}"
+    );
+    mock.assert_hits(
+        &format!("/api/machines/{MACHINE}/collectInvestigationPackage"),
+        0,
+    );
+
+    // With the confirmed arguments the state runs the call once; a replay is refused.
+    let confirmed = json!({
+        "name": "defender_response",
+        "arguments": collect_args(),
+        "inputResponses": { "confirm": { "action": "accept", "content": { "confirm": true } } },
+        "requestState": first["result"]["requestState"],
+    });
+    let ok = proc.request("tools/call", confirmed.clone());
+    assert_eq!(ok["result"]["structuredContent"]["id"], ACTION_ID, "{ok}");
+    let replay = proc.request("tools/call", confirmed);
+    assert_eq!(
+        replay["result"]["structuredContent"]["code"],
+        json!("not_confirmed"),
+        "{replay}"
+    );
+    mock.assert_hits(
+        &format!("/api/machines/{MACHINE}/collectInvestigationPackage"),
+        1,
     );
     assert!(proc.shutdown().success());
 }

@@ -2,8 +2,12 @@
 
 mod common;
 
+use std::io::{BufRead, BufReader, Write};
+use std::process::Stdio;
+
 use common::McpProcess;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const SKILLS: [&str; 5] = [
     "compromised_user_skill",
@@ -92,44 +96,104 @@ fn test_kql_hunting_skill_needs_no_arguments() {
     assert!(server.shutdown().success());
 }
 
-#[test]
-fn test_hunting_skill_is_a_resource() {
-    let mut server = McpProcess::start(&["--read-only"], &[]);
-    let resp = server.request("resources/list", json!({}));
-    let resources = resp["result"]["resources"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no resources in {resp}"));
-    let skill = resources
-        .iter()
-        .find(|r| r["uri"] == "skill://ms-defender/kql-hunting")
-        .unwrap_or_else(|| panic!("skill not listed: {resp}"));
-    assert_eq!(skill["mimeType"], "text/markdown");
+const SKILL_URI: &str = "skill://defender-hunting/SKILL.md";
 
-    let resp = server.request(
-        "resources/read",
-        json!({ "uri": "skill://ms-defender/kql-hunting" }),
-    );
-    let text = resp["result"]["contents"][0]["text"]
+fn read_text(server: &mut McpProcess, uri: &str) -> String {
+    let resp = server.request("resources/read", json!({ "uri": uri }));
+    resp["result"]["contents"][0]["text"]
         .as_str()
-        .unwrap_or_else(|| panic!("no skill text in {resp}"));
+        .unwrap_or_else(|| panic!("no text for {uri} in {resp}"))
+        .to_string()
+}
+
+#[test]
+fn test_hunting_skill_is_served_through_the_skills_extension() {
+    let mut server = McpProcess::start(&["--read-only"], &[]);
+    let resp = server.request("skills/list", json!({}));
+    let skills = resp["result"]["skills"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no skills in {resp}"));
+    assert_eq!(skills.len(), 1, "{resp}");
+    let skill = &skills[0];
+    assert_eq!(skill["uri"], SKILL_URI);
+    assert_eq!(skill["frontmatter"]["name"], "defender-hunting");
+    assert_eq!(resp["result"]["ttlMs"], 3_600_000, "{resp}");
+    let manifest = skill["resources"].as_array().expect("file manifest");
+    assert_eq!(manifest.len(), 7, "{skill}");
+
+    let got = server.request("skills/get", json!({ "uri": SKILL_URI }));
+    assert_eq!(&got["result"]["skill"], skill, "{got}");
+
+    // Every manifest entry reads back with the digest it was listed with.
+    for entry in manifest {
+        let uri = entry["uri"].as_str().expect("entry uri");
+        let text = read_text(&mut server, uri);
+        let hex: String = Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let digest = format!("sha256:{hex}");
+        assert_eq!(entry["digest"], digest, "{uri}");
+    }
+
+    let skill_md = read_text(&mut server, SKILL_URI);
+    assert!(skill_md.contains("references/techniques.md"));
+    let kql = read_text(&mut server, "skill://defender-hunting/references/kql.md");
     for needle in [
         "defender_hunting",
-        "validate",
         "maxRows",
         "truncated",
         "timespan",
         "arg_min",
         "dcount(DeviceName)",
     ] {
-        assert!(text.contains(needle), "skill lacks {needle}");
+        assert!(kql.contains(needle), "kql.md lacks {needle}");
     }
 
     let resp = server.request(
+        "skills/get",
+        json!({ "uri": "skill://defender-hunting/other/SKILL.md" }),
+    );
+    assert!(resp.get("error").is_some(), "expected an error: {resp}");
+    let resp = server.request(
         "resources/read",
-        json!({ "uri": "skill://ms-defender/other" }),
+        json!({ "uri": "skill://ms-defender/kql-hunting" }),
     );
     assert!(resp.get("error").is_some(), "expected an error: {resp}");
     assert!(server.shutdown().success());
+}
+
+#[test]
+fn test_legacy_initialize_is_rejected() {
+    let mut child = common::server_command(&["--read-only"], &[])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn server");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "legacy", "version": "0" }
+        }
+    });
+    writeln!(stdin, "{init}").expect("write initialize");
+    stdin.flush().expect("flush initialize");
+    let mut line = String::new();
+    stdout
+        .read_line(&mut line)
+        .expect("read initialize response");
+    let resp: Value = serde_json::from_str(&line).expect("JSON response");
+    assert_eq!(resp["error"]["code"], -32022, "{resp}");
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[test]
@@ -143,7 +207,7 @@ fn test_instructions_are_short_and_point_to_the_skill() {
         "instructions are {} characters",
         instructions.chars().count()
     );
-    assert!(instructions.contains("skill://ms-defender/kql-hunting"));
+    assert!(instructions.contains(SKILL_URI));
     for tool in [
         "defender_hunting",
         "defender_ti",
@@ -160,5 +224,12 @@ fn test_instructions_are_short_and_point_to_the_skill() {
     }
     let caps = info.capabilities;
     assert!(caps.tools.is_some() && caps.prompts.is_some() && caps.resources.is_some());
+    assert!(
+        caps.extensions
+            .as_ref()
+            .is_some_and(|e| e.contains_key("io.modelcontextprotocol/skills")),
+        "skills extension not declared: {:?}",
+        caps.extensions
+    );
     assert_eq!(info.server_info.name, "microsoft-defender-mcp");
 }

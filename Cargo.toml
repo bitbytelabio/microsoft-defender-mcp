@@ -1,6 +1,6 @@
 [package]
 name = "microsoft-defender-mcp-server"
-version = "2.0.0"
+version = "3.0.0"
 edition = "2024"
 description = "Rust MCP server for Microsoft Defender XDR and Defender for Endpoint APIs"
 license = "MIT"
@@ -19,13 +19,13 @@ resolver = "3"
 
 [dependencies]
 kql-parser = { version = "0.1.0", path = "crates/kql-parser" }
-rmcp = { version = "3", features = [
+rmcp = { version = "3.12", features = [
     "server",
     "macros",
     "transport-io",
     "transport-streamable-http-server",
     "schemars",
-    "elicitation",
+    "request-state",
 ] }
 
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "signal", "sync", "fs"] }

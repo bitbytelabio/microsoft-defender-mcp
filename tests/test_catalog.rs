@@ -406,7 +406,7 @@ fn test_all_categories_enabled_lists_ten_tools_full_annotations_and_server_info(
         "--enable-triage",
     ];
 
-    // First: inspect initialize response directly using server_command
+    // First: inspect the server/discover response directly using server_command
     {
         let mut child = common::server_command(flags, &[])
             .stdin(std::process::Stdio::piped())
@@ -418,31 +418,35 @@ fn test_all_categories_enabled_lists_ten_tools_full_annotations_and_server_info(
         let mut stdin = child.stdin.take().expect("child stdin");
         let mut stdout = BufReader::new(child.stdout.take().expect("child stdout"));
 
-        let init_req = json!({
+        let discover_req = json!({
             "jsonrpc": "2.0",
             "id": 1,
-            "method": "initialize",
+            "method": "server/discover",
             "params": {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": { "name": "catalog-test", "version": "1.0" }
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": { "name": "catalog-test", "version": "1.0" },
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
             }
         });
-        writeln!(stdin, "{init_req}").expect("write initialize");
-        stdin.flush().expect("flush initialize");
+        writeln!(stdin, "{discover_req}").expect("write discover");
+        stdin.flush().expect("flush discover");
 
         let mut line = String::new();
-        stdout
-            .read_line(&mut line)
-            .expect("read initialize response");
-        let init_resp: Value = serde_json::from_str(&line).expect("valid JSON initialize response");
-        let result = &init_resp["result"];
+        stdout.read_line(&mut line).expect("read discover response");
+        let discover: Value = serde_json::from_str(&line).expect("valid JSON discover response");
+        let result = &discover["result"];
 
-        // Assert literal "2.0.0"
-        let ver = result["serverInfo"]["version"]
+        let ver = result["_meta"]["io.modelcontextprotocol/serverInfo"]["version"]
             .as_str()
-            .expect("version string");
-        assert_eq!(ver, "2.0.0", "serverInfo.version must be literal '2.0.0'");
+            .unwrap_or_else(|| panic!("no serverInfo version in {discover}"));
+        assert_eq!(ver, "3.0.0", "serverInfo.version must be literal '3.0.0'");
+        assert_eq!(
+            result["supportedVersions"],
+            json!(["2026-07-28"]),
+            "{discover}"
+        );
 
         // Assert instructions contain NO migration-table name
         let instructions = result["instructions"]
@@ -604,7 +608,7 @@ fn test_hunting_schema_offers_every_action_input() {
     );
     let description = hunting["description"].as_str().unwrap();
     for needle in [
-        "skill://ms-defender/kql-hunting",
+        "skill://defender-hunting/SKILL.md",
         "'validate'",
         "'run'",
         "'schema'",

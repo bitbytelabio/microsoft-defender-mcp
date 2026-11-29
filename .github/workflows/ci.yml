@@ -109,3 +109,9 @@ jobs:
       - name: Package and verify crates
         # The server depends on the unpublished kql-parser; packaging the workspace verifies both.
         run: cargo package --workspace --locked
+
+      - name: Check Homebrew formula template
+        run: |
+          sha() { printf '%064d' 0 | tr 0 "$1"; }
+          .github/scripts/render-homebrew-formula.sh 0.0.0 "$(sha 0)" "$(sha 1)" "$(sha 2)" "$(sha 3)" > "$RUNNER_TEMP/f.rb"
+          ruby -c "$RUNNER_TEMP/f.rb"

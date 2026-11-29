@@ -54,11 +54,11 @@ Under `--read-only`, tools 7–10 are hidden from `tools/list` and rejected loca
 
 ### Investigation Skills (MCP Prompts)
 
-The server also publishes five investigation playbooks as MCP prompts (`prompts/list`, `prompts/get`). Each returns read-only guidance, with KQL, for the tools above. Prompts never call Defender themselves, and they are available in every mode, including `--read-only`. Clients usually surface them as slash commands, for example `/ms_defender:ioc_sweep_skill`.
+The server also publishes five investigation playbooks as MCP prompts (`prompts/list`, `prompts/get`). They render the files of the `defender-hunting` skill (below). Each returns read-only guidance, with KQL, for the tools above. Prompts never call Defender themselves, and they are available in every mode, including `--read-only`. Clients usually surface them as slash commands, for example `/ms_defender:ioc_sweep_skill`.
 
 | Prompt | Arguments | What it returns |
 |---|---|---|
-| `kql_hunting_skill` | `goal` (optional) | Advanced hunting workflow, table cheat sheet, performance and correctness rules, examples, and pivots to the other tools |
+| `kql_hunting_skill` | `goal` (optional) | The skill's KQL reference: tool actions, policy, row bounds, tables, shapes, performance and pitfalls |
 | `ioc_sweep_skill` | `indicators` (required), `lookback` | Indicators refanged and classified (SHA256/SHA1/MD5, IP, domain, URL) into a ready-to-run `union` sweep, then a drill-down and correlation plan |
 | `incident_investigation_skill` | `incident_id` (required) | Evidence, device timelines, entry point, scope and report for one XDR incident |
 | `compromised_user_skill` | `account` (required), `lookback` | Alerts, sign-ins, phishing, cloud-app activity (inbox rules, consents, MFA changes) and endpoint logons for one account |
@@ -66,9 +66,21 @@ The server also publishes five investigation playbooks as MCP prompts (`prompts/
 
 `lookback` takes values such as `24h` or `7d` (default `7d`, at most `30d`). Arguments are validated before they are placed in KQL; a value that does not fit returns `invalid_params`.
 
-### KQL Hunting Skill (MCP Resource)
+### Defender Hunting Skill (MCP Skills extension)
 
-For agents, the full hunting skill is an MCP resource: `skill://ms-defender/kql-hunting` (`resources/list`, `resources/read`, markdown). It covers the `defender_hunting` actions, the query policy, `maxRows` and truncation, `timespan` against time filters, entity columns, hunting shapes (stacking, first seen, process-to-network joins, host timelines) and common Defender pitfalls. The server instructions stay short and point agents to it before their first query; agent runtimes that resolve `skill://` URIs from MCP resources load it by name.
+For agents, the hunting guidance is one skill, `defender-hunting`, at `skill://defender-hunting/SKILL.md`. The server declares the Skills extension (`io.modelcontextprotocol/skills`): `skills/list` lists it with a SHA-256 manifest of its files, `skills/get` returns it by URI, and every file is markdown readable through `resources/read` (also listed by `resources/list`). Listings and reads carry cache hints: one hour, public scope.
+
+| File | What it holds |
+|---|---|
+| `SKILL.md` | The hunt loop (frame, learn the tenant, shapes, run, read the answer, pivot, report), where to look next, and the rules |
+| `references/kql.md` | `defender_hunting` actions, the query policy, `maxRows` and truncation, `timespan`, tables and entity columns, hunting shapes, performance rules and Defender pitfalls |
+| `references/techniques.md` | Technique queries: first seen against a baseline, beaconing, process ancestry, lateral movement, credential access, mail to endpoint, alert roll-ups |
+| `references/ioc-sweep.md` | Indicator sweep playbook |
+| `references/incident-investigation.md` | One incident from evidence to report |
+| `references/compromised-user.md` | Compromised-account assessment |
+| `references/persistence.md` | Persistence and LOLBin abuse, ranked by prevalence |
+
+The server instructions stay short and point agents to the skill before their first query.
 
 > **Authoritative Schemas:**
 > Every tool publishes its complete JSON schema, parameter constraints, and security annotations via the standard MCP `tools/list` protocol endpoint.
@@ -171,6 +183,14 @@ The server supports two authentication modes via `--auth-mode <app|user>`:
 
 ## Installation & Build
 
+### Homebrew (macOS & Linux)
+
+```bash
+brew install bitbytelabio/tap/microsoft-defender-mcp
+```
+
+Upgrade with `brew upgrade microsoft-defender-mcp`. The formula installs a prebuilt `microsoft-defender-mcp-server` binary for macOS (arm64, Intel) or Linux (x86_64, arm64; glibc 2.35 or newer). The same binaries are attached to every [GitHub release](https://github.com/bitbytelabio/microsoft-defender-mcp/releases) with their SHA-256 checksums.
+
 ### Install via Cargo (crates.io)
 
 Install the pre-published crate directly from [crates.io](https://crates.io/crates/microsoft-defender-mcp-server):
@@ -263,7 +283,7 @@ export AZURE_CLIENT_SECRET="your-azure-client-secret"
 
 ### 2. Streamable HTTP Transport
 
-Streamable HTTP transport allows hosting the MCP server over HTTP SSE/POST at the `/mcp` endpoint.
+Streamable HTTP transport hosts the MCP server at the `/mcp` endpoint. It is stateless (MCP 2026-07-28): every POST carries the protocol version, client info and client capabilities in its `_meta`, the server answers with plain JSON (no SSE stream), and there are no sessions.
 
 ```bash
 export AZURE_TENANT_ID="00000000-0000-0000-0000-000000000000"
@@ -375,8 +395,8 @@ Six domain tools, no mutating surface:
 Every destructive tool action requires explicit operator approval before dispatching any request upstream:
 - **Protected Tools**: `defender_response`, `defender_device_response`, and `defender_indicators`.
 - **Non-Destructive Tool**: `defender_triage` actions update triage metadata and comments and do not trigger confirmation prompts.
-- **Interaction Protocol**: The server issues an MCP `Form` elicitation request displaying the tool, action, target identifiers, and justification reason. Only an explicit user acceptance (`confirm: true`) proceeds.
-- **Failure Handling**: If the MCP client lacks elicitation support, or the user declines, cancels, or times out (300 s), the call is rejected locally.
+- **Interaction Protocol**: The first `tools/call` returns an MCP 2026-07-28 `input_required` result: a form elicitation (key `confirm`) displaying the tool, action, target identifiers, and justification reason, and a sealed `requestState`. The client shows the form and retries the same call with `inputResponses.confirm` and the `requestState`. Only an explicit user acceptance (`confirm: true`) proceeds. The state is bound to that attempt's tool, action, full arguments, targets, justification and identity, and confirms one call only.
+- **Failure Handling**: If the MCP client does not declare form elicitation, or the user declines or cancels, the call is rejected locally. So is a retry whose arguments differ from the confirmed ones, or whose `requestState` is forged, expired (300 s), already used, or was issued before a server restart (the signing key lives in memory). Clients must support 2026-07-28 MRTR form elicitation.
 - **Automated Pipelines**: To run without human prompts in trusted automation, pass `--disable-human-confirmation` (`DEFENDER_DISABLE_HUMAN_CONFIRMATION=true`). A startup warning is printed to `stderr` and audit records record `confirmation: "turned_off"`.
 
 ---
@@ -614,7 +634,7 @@ The test matrix exercises:
 - RFC 3986 path-segment encoding and traversal defenses.
 - KQL parsing, the query policy, row bounding and compact answers (`kql-parser` corpus and policy tests, `defender_hunting` against a loopback Graph fixture); IP, hostname, hash, filename, and Unicode-boundary validation.
 - Mutation category gating (`live_response`, `device_response`, `offboarding`, `indicators`, `triage`).
-- Interactive human confirmation via MCP elicitation and `--disable-human-confirmation`.
+- Human confirmation via MRTR form elicitation (`input_required`), including argument binding and expiry, and `--disable-human-confirmation`.
 - Append-only mutation audit logging, mode 0600 file creation, and fail-closed guarantees.
 - Delegated user sign-in: PKCE browser flow, device code flow, in-memory token cache, single-flight renewal.
 - Upstream success parsing and HTTP error-status preservation through real loopback requests.
@@ -623,6 +643,14 @@ The test matrix exercises:
 - CLI flags, environment fallbacks, and flag-over-environment precedence.
 - Forensic staging: `0700`/`0600` permissions, SHA-256 digests, package-not-ready reporting, and quarantine-directory confinement.
 ---
+
+## Migrating from 2.x
+
+**Breaking changes.** Release 3.0.0 moves to MCP 2026-07-28.
+
+- The server speaks protocol 2026-07-28 only. Clients use `server/discover` and per-request `_meta` instead of `initialize`; a legacy `initialize` gets error `-32022`.
+- Destructive actions are confirmed through an `input_required` result and a retried `tools/call` (MRTR), not a server-to-client `elicitation/create` request.
+- The hunting skill is `skill://defender-hunting/SKILL.md`, served through `skills/list` / `skills/get`; the resource `skill://ms-defender/kql-hunting` is gone.
 
 ## Migrating from 1.x
 

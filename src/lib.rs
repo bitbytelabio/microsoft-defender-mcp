@@ -9,6 +9,6 @@ pub mod constants;
 pub mod error;
 pub mod hunting;
 pub mod prompts;
-pub mod resources;
 pub mod server;
+pub mod skills;
 pub mod validation;

@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-11-29
+
+### Breaking Changes
+
+- The server speaks MCP 2026-07-28 only: stateless, no `initialize`. Clients discover it with `server/discover` and send the protocol version, client info and client capabilities in every request's `_meta`. A legacy `initialize` is rejected with JSON-RPC error `-32022` (unsupported protocol version).
+- Human confirmation of destructive actions uses multi-round-trip requests: the first `tools/call` returns `resultType: "input_required"` with a form elicitation, and the client retries the call with `inputResponses` and the returned `requestState`. The state is sealed with a per-process key, bound to the tool, action, full arguments, targets, justification and identity of that attempt, confirms one call only, and expires after 300 s; a changed argument, a replayed, expired or foreign state, or a restart in between gives `not_confirmed`.
+- The hunting skill moved from the resource `skill://ms-defender/kql-hunting` to the skill `defender-hunting` at `skill://defender-hunting/SKILL.md`.
+
+### Added
+
+- The Skills extension (`io.modelcontextprotocol/skills`): `skills/list` and `skills/get` serve `defender-hunting` with a SHA-256 manifest of its seven files, which are readable through `resources/read`.
+- `references/techniques.md` in the skill: first seen against a baseline, beaconing, process ancestry, lateral movement, credential access, mail to endpoint and alert roll-ups, each with a checked query.
+- Cache hints (`ttlMs` one hour, public scope) on skill listings, resource listings and resource reads.
+- Prebuilt binaries for macOS (arm64, Intel) and Linux (x86_64, arm64) on every GitHub release, and a Homebrew formula: `brew install bitbytelabio/tap/microsoft-defender-mcp`.
+
+### Changed
+
+- `rmcp` 3.12.0.
+- The HTTP transport is stateless and answers with plain JSON instead of SSE streams; there are no sessions.
+- The host and incident timeline queries filter every `union` leg on time and device before the union; playbooks use `take_any()` instead of the deprecated `any()`.
+- The five prompts render the files of the `defender-hunting` skill; `kql_hunting_skill` returns the skill's KQL reference.
+
+### Removed
+
+- The `publish.yml` workflow; the release workflow publishes to crates.io.
+- The separate prompt text of `kql_hunting_skill`.
+
 ## [2.0.0] - 2026-11-07
 
 ### Breaking Changes

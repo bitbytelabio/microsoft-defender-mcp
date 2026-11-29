@@ -27,14 +27,14 @@ accounts, when it started, how far it spread, and what the analyst should do nex
    ```kql
    let device = "<DeviceId>";
    let t0 = datetime(<first activity, UTC>);
-   union isfuzzy=true
-     (DeviceProcessEvents | extend Kind = "process", Detail = ProcessCommandLine),
-     (DeviceNetworkEvents | extend Kind = "network", Detail = strcat(RemoteIP, ":", RemotePort, " ", RemoteUrl)),
-     (DeviceFileEvents | extend Kind = "file", Detail = strcat(ActionType, " ", FolderPath)),
-     (DeviceRegistryEvents | extend Kind = "registry", Detail = strcat(ActionType, " ", RegistryKey, "\\", RegistryValueName)),
-     (DeviceLogonEvents | extend Kind = "logon", Detail = strcat(ActionType, " ", LogonType, " from ", RemoteIP))
-   | where DeviceId == device and Timestamp between ((t0 - 2h) .. (t0 + 2h))
-   | project Timestamp, Kind, AccountName, InitiatingProcessFileName, FileName, Detail, SHA256, ReportId
+   let t1 = t0 - 2h;
+   let t2 = t0 + 2h;
+   union
+       (DeviceProcessEvents | where DeviceId == device and Timestamp between (t1 .. t2) | project Timestamp, Kind = "process", AccountName, Actor = InitiatingProcessFileName, Detail = ProcessCommandLine, SHA256, ReportId),
+       (DeviceNetworkEvents | where DeviceId == device and Timestamp between (t1 .. t2) | project Timestamp, Kind = "network", AccountName = InitiatingProcessAccountName, Actor = InitiatingProcessFileName, Detail = strcat(RemoteIP, ":", RemotePort, " ", RemoteUrl), SHA256 = InitiatingProcessSHA256, ReportId),
+       (DeviceFileEvents | where DeviceId == device and Timestamp between (t1 .. t2) | project Timestamp, Kind = "file", AccountName = InitiatingProcessAccountName, Actor = InitiatingProcessFileName, Detail = strcat(ActionType, " ", FolderPath), SHA256, ReportId),
+       (DeviceRegistryEvents | where DeviceId == device and Timestamp between (t1 .. t2) | project Timestamp, Kind = "registry", AccountName = InitiatingProcessAccountName, Actor = InitiatingProcessFileName, Detail = strcat(ActionType, " ", RegistryKey, "\\", RegistryValueName), SHA256 = InitiatingProcessSHA256, ReportId),
+       (DeviceLogonEvents | where DeviceId == device and Timestamp between (t1 .. t2) | project Timestamp, Kind = "logon", AccountName, Actor = InitiatingProcessFileName, Detail = strcat(ActionType, " ", LogonType, " from ", RemoteIP), SHA256 = InitiatingProcessSHA256, ReportId)
    | order by Timestamp asc
    | take 500
    ```
@@ -44,8 +44,8 @@ accounts, when it started, how far it spread, and what the analyst should do nex
    Check email delivery (`EmailEvents` / `EmailAttachmentInfo` / `UrlClickEvents` for the account),
    downloads (`DeviceFileEvents.FileOriginUrl`) and remote logons (`DeviceLogonEvents` with
    `LogonType` in `RemoteInteractive`, `Network`).
-5. **Scope.** Sweep the incident's hashes, IPs and domains across all devices (see the IOC sweep
-   skill) and the accounts' logons on other devices (`DeviceLogonEvents`, `IdentityLogonEvents`).
+5. **Scope.** Sweep the incident's hashes, IPs and domains across all devices (see `ioc-sweep.md`)
+   and the accounts' logons on other devices (`DeviceLogonEvents`, `IdentityLogonEvents`).
    Use `defender_machines` (`machine_get`, `logged_on_users`, `machine_alerts`) for device context.
 6. **Report**:
    - Summary: one paragraph with the verdict (true positive, benign, needs more data) and confidence.

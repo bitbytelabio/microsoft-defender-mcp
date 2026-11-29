@@ -7,7 +7,7 @@ suspicious from the common administrative noise.
 
 ## WORKFLOW
 
-Run each query with `defender_hunting`. When a device is given (see INPUTS), add
+Run each query with `defender_hunting`. When a device is given (the `persistence_hunt_skill` prompt's INPUTS, or your own scope), add
 `| where DeviceName =~ "<device>"` after the time filter. Otherwise keep the prevalence columns and
 start from the rarest rows.
 
@@ -17,7 +17,7 @@ start from the rarest rows.
    DeviceRegistryEvents
    | where Timestamp > ago(<lookback>) and ActionType == "RegistryValueSet"
    | where RegistryKey has_any (@"\CurrentVersion\Run", @"\CurrentVersion\RunOnce", @"\Winlogon", @"\Image File Execution Options", @"\Explorer\Shell Folders")
-   | summarize Devices = dcount(DeviceId), LastSeen = max(Timestamp), Example = any(DeviceName) by RegistryKey, RegistryValueName, RegistryValueData, InitiatingProcessFileName
+   | summarize Devices = dcount(DeviceId), LastSeen = max(Timestamp), Example = take_any(DeviceName) by RegistryKey, RegistryValueName, RegistryValueData, InitiatingProcessFileName
    | order by Devices asc
    ```
 
@@ -27,7 +27,7 @@ start from the rarest rows.
    DeviceEvents
    | where Timestamp > ago(<lookback>) and ActionType in ("ScheduledTaskCreated", "ScheduledTaskUpdated", "ServiceInstalled")
    | extend F = parse_json(AdditionalFields)
-   | summarize Devices = dcount(DeviceId), LastSeen = max(Timestamp), Example = any(DeviceName) by ActionType, TaskName = tostring(F.TaskName), ServiceName = tostring(F.ServiceName), Detail = tostring(F.TaskContent), InitiatingProcessFileName
+   | summarize Devices = dcount(DeviceId), LastSeen = max(Timestamp), Example = take_any(DeviceName) by ActionType, TaskName = tostring(F.TaskName), ServiceName = tostring(F.ServiceName), Detail = tostring(F.TaskContent), InitiatingProcessFileName
    | order by Devices asc
    ```
 
@@ -55,7 +55,7 @@ start from the rarest rows.
        or (FileName =~ "rundll32.exe" and ProcessCommandLine has_any ("javascript", "http", ",#"))
        or (FileName =~ "regsvr32.exe" and ProcessCommandLine has_any ("/i:http", "scrobj.dll"))
        or (FileName =~ "bitsadmin.exe" and ProcessCommandLine has "/transfer")
-   | summarize Devices = dcount(DeviceId), Count = count(), LastSeen = max(Timestamp), Example = any(ProcessCommandLine), Parents = make_set(InitiatingProcessFileName, 10) by FileName
+   | summarize Devices = dcount(DeviceId), Count = count(), LastSeen = max(Timestamp), Example = take_any(ProcessCommandLine), Parents = make_set(InitiatingProcessFileName, 10) by FileName
    | order by Devices asc
    ```
 

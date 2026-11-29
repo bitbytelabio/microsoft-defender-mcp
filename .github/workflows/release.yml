@@ -1,0 +1,255 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to (re)publish, e.g. v3.0.0
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  release:
+    name: GitHub release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --profile minimal
+
+      - name: Check the tag against the package version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "microsoft-defender-mcp-server"))')"
+          if [[ "v${version}" != "${TAG}" ]]; then
+            echo "::error::Tag ${TAG} does not match package version ${version}"
+            exit 1
+          fi
+          prerelease=false
+          if [[ "${TAG}" == *-* ]]; then prerelease=true; fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          awk -v v="$VERSION" '$0 ~ "^## \\[" { if (found) exit; if (index($0, "## [" v "]") == 1) { found = 1; next } } found { print }' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "::warning::CHANGELOG.md has no section for ${VERSION}"
+          fi
+          cat >> notes.md <<EOF
+
+          ## Install
+
+          - Homebrew (macOS, Linux): \`brew install bitbytelabio/tap/microsoft-defender-mcp\`
+          - Cargo: \`cargo install microsoft-defender-mcp-server --locked\`
+          - Binaries: download \`microsoft-defender-mcp-server-${VERSION}-<target>.tar.gz\` below and check it against its \`.sha256\`.
+          EOF
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file notes.md
+          else
+            args=(--title "microsoft-defender-mcp ${VERSION}" --notes-file notes.md --verify-tag)
+            if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi
+            gh release create "$TAG" "${args[@]}"
+          fi
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15
+            target: x86_64-apple-darwin
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install --profile minimal
+          rustup target add ${{ matrix.target }}
+
+      - name: Cache Cargo data
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Smoke test the binary
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: |
+          "target/${{ matrix.target }}/release/microsoft-defender-mcp-server" --version | grep -Fx "microsoft-defender-mcp-server ${VERSION}"
+
+      - name: Package and upload
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          name="microsoft-defender-mcp-server-${VERSION}-${{ matrix.target }}.tar.gz"
+          tar -czf "$name" -C "target/${{ matrix.target }}/release" microsoft-defender-mcp-server
+          shasum -a 256 "$name" > "$name.sha256"
+          gh release upload "$TAG" "$name" "$name.sha256" --clobber
+
+  crates:
+    name: Publish to crates.io
+    needs: [release, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: crates-io
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --profile minimal
+
+      - name: Verify packages
+        # Builds both crates; the publish steps then skip the rebuild (--no-verify) so dependency
+        # build scripts never run with the registry token in the environment.
+        run: cargo package --workspace --locked
+
+      - name: Publish kql-parser when its version is new
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        run: |
+          set -euo pipefail
+          parser_version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "kql-parser"))')"
+          if curl -fsS -A "microsoft-defender-mcp release workflow" "https://crates.io/api/v1/crates/kql-parser/${parser_version}" > /dev/null 2>&1; then
+            echo "kql-parser ${parser_version} is already on crates.io"
+          else
+            cargo publish --locked --no-verify -p kql-parser
+          fi
+
+      - name: Publish the server when its version is new
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        run: |
+          set -euo pipefail
+          if curl -fsS -A "microsoft-defender-mcp release workflow" "https://crates.io/api/v1/crates/microsoft-defender-mcp-server/${VERSION}" > /dev/null 2>&1; then
+            echo "microsoft-defender-mcp-server ${VERSION} is already on crates.io"
+          else
+            cargo publish --locked --no-verify -p microsoft-defender-mcp-server
+          fi
+
+  # Regenerates Formula/microsoft-defender-mcp.rb in bitbytelabio/homebrew-tap.
+  # HOMEBREW_TAP_DEPLOY_KEY is the private half of a write deploy key on that repo; without it the
+  # job warns and skips.
+  homebrew:
+    name: Bump the Homebrew formula
+    needs: [release, build]
+    if: needs.release.outputs.prerelease == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Render and push the formula
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$HOMEBREW_TAP_DEPLOY_KEY" ]; then
+            echo "::warning::HOMEBREW_TAP_DEPLOY_KEY is not set; the Homebrew formula was not bumped"
+            exit 0
+          fi
+          latest=$(gh release view --json tagName -q .tagName)
+          if [ "$latest" != "$TAG" ]; then
+            echo "::warning::$TAG is not the latest release ($latest); the Homebrew formula was not changed"
+            exit 0
+          fi
+          gh release download "$TAG" -p '*.sha256' -D "$RUNNER_TEMP/shas"
+          sha() { cut -d' ' -f1 "$RUNNER_TEMP/shas/microsoft-defender-mcp-server-$VERSION-$1.tar.gz.sha256"; }
+          mac_arm=$(sha aarch64-apple-darwin)
+          mac_x86=$(sha x86_64-apple-darwin)
+          linux_arm=$(sha aarch64-unknown-linux-gnu)
+          linux_x86=$(sha x86_64-unknown-linux-gnu)
+          ssh_dir="$RUNNER_TEMP/tap-ssh"
+          mkdir -m 700 "$ssh_dir"
+          (umask 077; printf '%s\n' "$HOMEBREW_TAP_DEPLOY_KEY" > "$ssh_dir/key")
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o StrictHostKeyChecking=yes"
+          git clone --depth 1 git@github.com:bitbytelabio/homebrew-tap.git "$RUNNER_TEMP/tap"
+          mkdir -p "$RUNNER_TEMP/tap/Formula"
+          .github/scripts/render-homebrew-formula.sh "$VERSION" "$mac_arm" "$mac_x86" "$linux_arm" "$linux_x86" > "$RUNNER_TEMP/tap/Formula/microsoft-defender-mcp.rb"
+          cd "$RUNNER_TEMP/tap"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/microsoft-defender-mcp.rb
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "microsoft-defender-mcp $VERSION"
+          for _ in 1 2 3; do
+            git push origin HEAD:main && exit 0
+            git pull --rebase origin main
+          done
+          echo "::error::could not push the Homebrew formula bump"
+          exit 1
