@@ -442,6 +442,11 @@ fn test_all_categories_enabled_lists_ten_tools_full_annotations_and_server_info(
             .as_str()
             .unwrap_or_else(|| panic!("no serverInfo version in {discover}"));
         assert_eq!(
+            ver,
+            env!("CARGO_PKG_VERSION"),
+            "serverInfo.version must be the crate version"
+        );
+        assert_eq!(
             result["supportedVersions"],
             json!([
                 "2024-11-05",
