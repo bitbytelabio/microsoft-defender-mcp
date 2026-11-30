@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.1] - 2026-11-30
+
+### Fixed
+
+- Clients on protocols before 2026-07-28 can connect again: a legacy `initialize` opens a session instead of being rejected with `-32022`. Destructive actions in such sessions are confirmed through a server-to-client `elicitation/create` form request; 2026-07-28 requests keep using MRTR `input_required`.
+
 ## [3.0.0] - 2026-11-29
 
 ### Breaking Changes
