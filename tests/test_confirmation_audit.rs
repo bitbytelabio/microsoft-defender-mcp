@@ -98,6 +98,95 @@ async fn test_confirm_accepted_runs_upstream_and_records_elicitations() {
     assert!(proc.shutdown().success());
 }
 
+/// A session opened with `initialize` (2025-06-18) against the collection mock.
+fn start_legacy_collect(
+    mock: &common::MockUpstream,
+    audit_file: &std::path::Path,
+    with_elicitation: bool,
+    response: ElicitationResponse,
+) -> McpProcess {
+    McpProcess::start_legacy(
+        &[
+            "--enable-live-response",
+            "--audit-log",
+            audit_file.to_str().unwrap(),
+        ],
+        &[
+            ("DEFENDER_ENDPOINT_BASE_URL", &mock.base_url),
+            ("DEFENDER_AUTHORITY_BASE_URL", &mock.base_url),
+        ],
+        with_elicitation,
+        response,
+    )
+}
+
+#[tokio::test]
+async fn test_legacy_session_confirms_through_elicitation_create() {
+    let mock = spawn_mock(create_upstream_app()).await;
+    let scratch = ScratchDir::new("legacy-confirm-accept");
+    let audit_file = scratch.0.join("audit.jsonl");
+    let mut proc =
+        start_legacy_collect(&mock, &audit_file, true, ElicitationResponse::AcceptConfirm);
+
+    let res = proc.call_tool("defender_response", collect_args());
+    assert_ne!(res["result"]["isError"], json!(true), "{res:?}");
+    assert_eq!(res["result"]["structuredContent"]["id"], ACTION_ID);
+    mock.assert_hits(
+        &format!("/api/machines/{MACHINE}/collectInvestigationPackage"),
+        1,
+    );
+    let messages = proc.recorded_elicitations();
+    assert_eq!(messages.len(), 1, "expected 1 elicitation/create request");
+    assert!(messages[0].contains("Tool:    defender_response"));
+    assert!(messages[0].contains(MACHINE));
+    assert!(proc.shutdown().success());
+}
+
+#[tokio::test]
+async fn test_legacy_session_decline_returns_not_confirmed() {
+    let mock = spawn_mock(create_upstream_app()).await;
+    let scratch = ScratchDir::new("legacy-confirm-decline");
+    let audit_file = scratch.0.join("audit.jsonl");
+    let mut proc = start_legacy_collect(&mock, &audit_file, true, ElicitationResponse::Decline);
+
+    let res = proc.call_tool("defender_response", collect_args());
+    assert_eq!(
+        res["result"]["structuredContent"]["code"],
+        json!("not_confirmed"),
+        "{res:?}"
+    );
+    mock.assert_hits(
+        &format!("/api/machines/{MACHINE}/collectInvestigationPackage"),
+        0,
+    );
+    assert!(proc.shutdown().success());
+}
+
+#[tokio::test]
+async fn test_legacy_session_without_elicitation_is_unavailable() {
+    let mock = spawn_mock(create_upstream_app()).await;
+    let scratch = ScratchDir::new("legacy-confirm-unavailable");
+    let audit_file = scratch.0.join("audit.jsonl");
+    let mut proc = start_legacy_collect(
+        &mock,
+        &audit_file,
+        false,
+        ElicitationResponse::AcceptConfirm,
+    );
+
+    let res = proc.call_tool("defender_response", collect_args());
+    assert_eq!(
+        res["result"]["structuredContent"]["code"],
+        json!("confirmation_unavailable"),
+        "{res:?}"
+    );
+    mock.assert_hits(
+        &format!("/api/machines/{MACHINE}/collectInvestigationPackage"),
+        0,
+    );
+    assert!(proc.shutdown().success());
+}
+
 #[tokio::test]
 async fn test_confirm_declined_via_false_returns_not_confirmed_and_zero_hits() {
     let mock = spawn_mock(create_upstream_app()).await;

@@ -163,8 +163,16 @@ fn test_hunting_skill_is_served_through_the_skills_extension() {
     assert!(server.shutdown().success());
 }
 
-#[test]
-fn test_legacy_initialize_is_rejected() {
+/// Sends `initialize` naming `requested` to a fresh server and returns the response, with the
+/// child and its pipes for the rest of the session.
+fn legacy_initialize(
+    requested: &str,
+) -> (
+    std::process::Child,
+    std::process::ChildStdin,
+    BufReader<std::process::ChildStdout>,
+    Value,
+) {
     let mut child = common::server_command(&["--read-only"], &[])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -178,7 +186,7 @@ fn test_legacy_initialize_is_rejected() {
         "id": 1,
         "method": "initialize",
         "params": {
-            "protocolVersion": "2025-11-25",
+            "protocolVersion": requested,
             "capabilities": {},
             "clientInfo": { "name": "legacy", "version": "0" }
         }
@@ -190,7 +198,36 @@ fn test_legacy_initialize_is_rejected() {
         .read_line(&mut line)
         .expect("read initialize response");
     let resp: Value = serde_json::from_str(&line).expect("JSON response");
-    assert_eq!(resp["error"]["code"], -32022, "{resp}");
+    (child, stdin, stdout, resp)
+}
+
+#[test]
+fn test_legacy_initialize_is_accepted() {
+    let (mut child, mut stdin, mut stdout, resp) = legacy_initialize("2025-11-25");
+    assert_eq!(resp["result"]["protocolVersion"], "2025-11-25", "{resp}");
+    for msg in [
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    ] {
+        writeln!(stdin, "{msg}").expect("write request");
+    }
+    stdin.flush().expect("flush requests");
+    let mut line = String::new();
+    stdout
+        .read_line(&mut line)
+        .expect("read tools/list response");
+    let resp: Value = serde_json::from_str(&line).expect("JSON response");
+    assert_eq!(resp["id"], 2, "{resp}");
+    let tools = resp["result"]["tools"].as_array().expect("tools array");
+    assert!(!tools.is_empty(), "{resp}");
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // `initialize` naming 2026-07-28 (which has no handshake) falls back to the newest legacy
+    // revision instead of failing.
+    let (mut child, stdin, _stdout, resp) = legacy_initialize("2026-07-28");
+    assert_eq!(resp["result"]["protocolVersion"], "2025-11-25", "{resp}");
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();

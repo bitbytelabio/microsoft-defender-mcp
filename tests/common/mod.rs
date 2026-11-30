@@ -233,8 +233,11 @@ pub struct McpProcess {
     pub elicitation_response: ElicitationResponse,
     pub elicitation_messages: Vec<String>,
     stderr_file: Option<PathBuf>,
-    /// Declared in every request's `_meta` (2026-07-28 is stateless).
+    /// Declared in every request's `_meta` (2026-07-28 is stateless), or once in `initialize`.
     client_capabilities: Value,
+    /// Session opened with `initialize` (protocol 2025-06-18): no `_meta`, confirmation arrives
+    /// as a server-to-client `elicitation/create` request.
+    legacy: bool,
 }
 
 impl Drop for McpProcess {
@@ -312,12 +315,36 @@ pub fn server_command(args: &[&str], envs: &[(&str, &str)]) -> Command {
 impl McpProcess {
     /// Spawn the server over stdio without declaring elicitation capability.
     pub fn start(args: &[&str], envs: &[(&str, &str)]) -> Self {
-        Self::start_with_options(args, envs, false, ElicitationResponse::AcceptConfirm, false)
+        Self::start_with_options(
+            args,
+            envs,
+            false,
+            ElicitationResponse::AcceptConfirm,
+            false,
+            false,
+        )
     }
 
     /// Spawn the server with elicitation capability enabled (defaults to AcceptConfirm).
     pub fn start_with_elicitation(args: &[&str], envs: &[(&str, &str)]) -> Self {
-        Self::start_with_options(args, envs, true, ElicitationResponse::AcceptConfirm, false)
+        Self::start_with_options(
+            args,
+            envs,
+            true,
+            ElicitationResponse::AcceptConfirm,
+            false,
+            false,
+        )
+    }
+
+    /// Spawn the server and open a legacy session with `initialize` (protocol 2025-06-18).
+    pub fn start_legacy(
+        args: &[&str],
+        envs: &[(&str, &str)],
+        with_elicitation: bool,
+        response: ElicitationResponse,
+    ) -> Self {
+        Self::start_with_options(args, envs, with_elicitation, response, false, true)
     }
 
     /// Spawn the server with elicitation capability and a specific scripted response.
@@ -326,7 +353,7 @@ impl McpProcess {
         envs: &[(&str, &str)],
         response: ElicitationResponse,
     ) -> Self {
-        Self::start_with_options(args, envs, true, response, false)
+        Self::start_with_options(args, envs, true, response, false, false)
     }
 
     /// Spawn the server with stderr directed to /dev/null.
@@ -336,7 +363,7 @@ impl McpProcess {
         with_elicitation: bool,
         response: ElicitationResponse,
     ) -> Self {
-        Self::start_with_options(args, envs, with_elicitation, response, true)
+        Self::start_with_options(args, envs, with_elicitation, response, true, false)
     }
 
     fn start_with_options(
@@ -345,6 +372,7 @@ impl McpProcess {
         with_elicitation: bool,
         response: ElicitationResponse,
         null_stderr: bool,
+        legacy: bool,
     ) -> Self {
         let (stderr_cfg, stderr_path) = if null_stderr {
             (Stdio::null(), None)
@@ -388,11 +416,26 @@ impl McpProcess {
             } else {
                 json!({})
             },
+            legacy,
         };
 
-        // No `initialize` on 2026-07-28; discover doubles as the startup sync.
-        let disc = proc.request("server/discover", json!({}));
-        assert!(disc.get("result").is_some(), "discover failed: {disc}");
+        if legacy {
+            let caps = proc.client_capabilities.clone();
+            let init = proc.request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": caps,
+                    "clientInfo": { "name": "integration-test", "version": "0" },
+                }),
+            );
+            assert!(init.get("result").is_some(), "initialize failed: {init}");
+            proc.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        } else {
+            // No `initialize` on 2026-07-28; discover doubles as the startup sync.
+            let disc = proc.request("server/discover", json!({}));
+            assert!(disc.get("result").is_some(), "discover failed: {disc}");
+        }
         proc
     }
 
@@ -420,22 +463,25 @@ impl McpProcess {
         stdin.flush().expect("flush request");
     }
 
-    /// Send a JSON-RPC request with the 2026-07-28 per-request `_meta` and return the response
-    /// with the matching id.
+    /// Send a JSON-RPC request (with the 2026-07-28 per-request `_meta` unless the session is
+    /// legacy) and return the response with the matching id. A legacy session's
+    /// `elicitation/create` requests are answered per [`Self::elicitation_response`] meanwhile.
     pub fn request(&mut self, method: &str, mut params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
-        params
-            .as_object_mut()
-            .expect("params must be a JSON object")
-            .insert(
-                "_meta".to_string(),
-                json!({
-                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientInfo": { "name": "integration-test", "version": "0" },
-                    "io.modelcontextprotocol/clientCapabilities": self.client_capabilities,
-                }),
-            );
+        if !self.legacy {
+            params
+                .as_object_mut()
+                .expect("params must be a JSON object")
+                .insert(
+                    "_meta".to_string(),
+                    json!({
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientInfo": { "name": "integration-test", "version": "0" },
+                        "io.modelcontextprotocol/clientCapabilities": self.client_capabilities,
+                    }),
+                );
+        }
         self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
         loop {
             let mut line = String::new();
@@ -444,6 +490,30 @@ impl McpProcess {
             let msg: Value = serde_json::from_str(&line).expect("response is JSON");
             if msg.get("id") == Some(&json!(id)) {
                 return msg;
+            }
+            if msg.get("method") == Some(&json!("elicitation/create")) {
+                if let Some(text) = msg.pointer("/params/message").and_then(Value::as_str) {
+                    self.elicitation_messages.push(text.to_string());
+                }
+                let answer = self.scripted_answer();
+                self.send(json!({ "jsonrpc": "2.0", "id": msg["id"], "result": answer }));
+            }
+        }
+    }
+
+    /// The elicitation result scripted by [`Self::elicitation_response`].
+    fn scripted_answer(&self) -> Value {
+        let accept = json!({ "action": "accept", "content": { "confirm": true } });
+        match self.elicitation_response {
+            ElicitationResponse::AcceptConfirm => accept,
+            ElicitationResponse::AcceptReject => {
+                json!({ "action": "accept", "content": { "confirm": false } })
+            }
+            ElicitationResponse::Decline => json!({ "action": "decline" }),
+            ElicitationResponse::Cancel => json!({ "action": "cancel" }),
+            ElicitationResponse::AcceptAfterExpiry => {
+                std::thread::sleep(Duration::from_millis(500));
+                accept
             }
         }
     }
@@ -483,19 +553,7 @@ impl McpProcess {
         if let Some(text) = confirm.pointer("/params/message").and_then(Value::as_str) {
             self.elicitation_messages.push(text.to_string());
         }
-        let accept = json!({ "action": "accept", "content": { "confirm": true } });
-        let answer = match self.elicitation_response {
-            ElicitationResponse::AcceptConfirm => accept,
-            ElicitationResponse::AcceptReject => {
-                json!({ "action": "accept", "content": { "confirm": false } })
-            }
-            ElicitationResponse::Decline => json!({ "action": "decline" }),
-            ElicitationResponse::Cancel => json!({ "action": "cancel" }),
-            ElicitationResponse::AcceptAfterExpiry => {
-                std::thread::sleep(Duration::from_millis(500));
-                accept
-            }
-        };
+        let answer = self.scripted_answer();
         let mut retry = params;
         retry["inputResponses"] = json!({ "confirm": answer });
         retry["requestState"] = result["requestState"].clone();

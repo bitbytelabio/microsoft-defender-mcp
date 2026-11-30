@@ -444,7 +444,13 @@ fn test_all_categories_enabled_lists_ten_tools_full_annotations_and_server_info(
         assert_eq!(ver, "3.0.0", "serverInfo.version must be literal '3.0.0'");
         assert_eq!(
             result["supportedVersions"],
-            json!(["2026-07-28"]),
+            json!([
+                "2024-11-05",
+                "2025-03-26",
+                "2025-06-18",
+                "2025-11-25",
+                "2026-07-28"
+            ]),
             "{discover}"
         );
 

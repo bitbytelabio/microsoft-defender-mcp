@@ -26,6 +26,7 @@ rmcp = { version = "3.12", features = [
     "transport-streamable-http-server",
     "schemars",
     "request-state",
+    "elicitation",
 ] }
 
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "signal", "sync", "fs"] }

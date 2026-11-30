@@ -1,5 +1,6 @@
-//! Human confirmation for destructive actions through MCP form elicitation, carried by MRTR
-//! (`input_required` results and `tools/call` retries) on protocol 2026-07-28.
+//! Human confirmation for destructive actions through MCP form elicitation: carried by MRTR
+//! (`input_required` results and `tools/call` retries) on protocol 2026-07-28, and by a
+//! server-to-client `elicitation/create` request in sessions opened with `initialize`.
 //!
 //! Enforces FR-033 before any destructive action is sent to upstream APIs.
 
@@ -300,6 +301,41 @@ pub fn confirm(
                 .map_err(|_| "malformed confirmation answer")
         });
     Confirmation::Decided(map_elicitation_result(answer))
+}
+
+/// Human confirmation in a session opened with `initialize` (protocols before 2026-07-28), where
+/// MRTR does not exist: a server-to-client `elicitation/create` form request answered inline,
+/// bounded by [`elicitation_timeout`]. A timeout, transport error, decline or cancel is a decline.
+#[allow(clippy::too_many_arguments)]
+pub async fn confirm_in_session(
+    peer: &rmcp::Peer<rmcp::RoleServer>,
+    caps: Option<&ClientCapabilities>,
+    tool: &str,
+    action: &str,
+    parameters: &serde_json::Map<String, Value>,
+    targets: &[AuditTarget],
+    justification: &str,
+    identity: &IdentitySnapshot,
+) -> ConfirmationOutcome {
+    if !form_elicitation_supported(caps) {
+        return ConfirmationOutcome::Unavailable;
+    }
+    let params = ElicitRequestParams::FormElicitationParams {
+        meta: None,
+        message: build_confirmation_message(
+            tool,
+            action,
+            parameters,
+            targets,
+            justification,
+            identity,
+        ),
+        requested_schema: confirmation_schema(),
+    };
+    map_elicitation_result(
+        peer.create_elicitation_with_timeout(params, Some(elicitation_timeout()))
+            .await,
+    )
 }
 
 #[cfg(test)]

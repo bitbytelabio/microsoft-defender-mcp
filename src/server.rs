@@ -3823,8 +3823,9 @@ impl DefenderServer {
 /// 1. Read-only barrier: rejects if `--read-only` is active.
 /// 2. Category check: verifies tool category (and offboarding if applicable) is enabled.
 /// 3. Validation check: inspects `validation_result` and enforces `justification` >= 10 chars.
-/// 4. Human confirmation: if tool is destructive and confirmation is enabled, asks the human through an
-///    MRTR `input_required` form elicitation; the retry carries the answer.
+/// 4. Human confirmation: if tool is destructive and confirmation is enabled, asks the human through a
+///    form elicitation: MRTR `input_required` on 2026-07-28 (the retry carries the answer), or a
+///    server-to-client `elicitation/create` in sessions opened with `initialize`.
 /// 5. Audit intent record: writes pre-network intent record (fail-closed: on error, fails before network).
 /// 6. Single upstream request: executes the provided upstream closure exactly once (no retries).
 /// 7. Audit outcome record: writes post-network outcome record.
@@ -3926,22 +3927,45 @@ impl DefenderServer {
 
         // 4. Confirmation
         let confirmation_outcome = if req.tool.destructive() && self.config.confirm_destructive {
-            let round = req
+            let caps = req.context.client_capabilities();
+            // 2026-07-28+ has no server-to-client requests: confirm through MRTR. Sessions opened
+            // with `initialize` have no MRTR: confirm through `elicitation/create`.
+            let stateless = req
                 .context
-                .extensions
-                .get::<crate::confirm::ToolRound>()
-                .cloned()
-                .unwrap_or_default();
-            let decision = crate::confirm::confirm(
-                req.context.client_capabilities().as_ref(),
-                &round,
-                req.tool.name(),
-                req.action,
-                &req.parameters,
-                &req.targets,
-                justification,
-                &identity,
-            );
+                .protocol_version()
+                .is_some_and(|v| !v.has_initialize());
+            let decision = if stateless {
+                let round = req
+                    .context
+                    .extensions
+                    .get::<crate::confirm::ToolRound>()
+                    .cloned()
+                    .unwrap_or_default();
+                crate::confirm::confirm(
+                    caps.as_ref(),
+                    &round,
+                    req.tool.name(),
+                    req.action,
+                    &req.parameters,
+                    &req.targets,
+                    justification,
+                    &identity,
+                )
+            } else {
+                Confirmation::Decided(
+                    crate::confirm::confirm_in_session(
+                        &req.context.peer,
+                        caps.as_ref(),
+                        req.tool.name(),
+                        req.action,
+                        &req.parameters,
+                        &req.targets,
+                        justification,
+                        &identity,
+                    )
+                    .await,
+                )
+            };
 
             match decision {
                 // No audit record: nothing was attempted yet; the retry is the attempt.
@@ -6613,9 +6637,6 @@ impl DefenderServer {
     }
 }
 
-/// Protocol revisions this server speaks: 2026-07-28 only (stateless, MRTR).
-const SUPPORTED_VERSIONS: &[ProtocolVersion] = &[ProtocolVersion::V_2026_07_28];
-
 /// Server instructions: short (agent runtimes truncate long ones); the hunting guidance lives in the
 /// `defender-hunting` skill (`skill://defender-hunting/SKILL.md`).
 pub const INSTRUCTIONS: &str = "Microsoft Defender XDR and Defender for Endpoint through Microsoft Graph Security and \
@@ -6666,11 +6687,6 @@ impl ServerHandler for DefenderServer {
             env!("CARGO_PKG_VERSION"),
         ))
         .with_instructions(INSTRUCTIONS)
-    }
-
-    /// MCP 2026-07-28 only: a legacy `initialize` is refused with `-32022`.
-    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
-        std::borrow::Cow::Borrowed(SUPPORTED_VERSIONS)
     }
 
     async fn list_resources(

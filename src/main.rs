@@ -179,7 +179,7 @@ async fn run_http(
 
     let mut http_config = StreamableHttpServerConfig::default()
         .with_cancellation_token(ct.child_token())
-        .with_legacy_session_mode(false)
+        .with_legacy_session_mode(true)
         .with_stateless_protocol_metadata_required(true)
         .with_json_response(true);
     if allowed_hosts.iter().any(|h| h == "*") {
@@ -190,7 +190,8 @@ async fn run_http(
         http_config = http_config.with_allowed_hosts(allowed_hosts);
     }
 
-    // One server per request (stateless 2026-07-28); Advanced Hunting schemas are cached for all of them.
+    // One server per legacy session or per stateless 2026-07-28 request; Advanced Hunting schemas
+    // are cached for all of them.
     let schema_cache = SchemaCache::default();
     let service = StreamableHttpService::new(
         move || {
