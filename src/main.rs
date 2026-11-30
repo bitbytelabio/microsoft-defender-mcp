@@ -72,6 +72,20 @@ async fn main() -> anyhow::Result<()> {
             "WARNING: human confirmation for destructive actions is turned OFF; destructive tools run without a confirmation prompt and the audit log records each one as unconfirmed."
         );
     }
+    if config.categories.any()
+        && config.confirm_destructive
+        && !config.no_confirm_actions.is_empty()
+    {
+        let list = config
+            .no_confirm_actions
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        eprintln!(
+            "NOTE: human confirmation is skipped for: {list}; the audit log records each as exempted."
+        );
+    }
     if config.transport == TransportMode::Http {
         warn_if_non_loopback(&config.bind_address);
     }

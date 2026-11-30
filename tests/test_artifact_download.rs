@@ -9,7 +9,7 @@ use axum::{
     response::IntoResponse,
 };
 use common::{ScratchDir, base_config, spawn_mock, test_server};
-use microsoft_defender_mcp_server::cli::ServerConfig;
+use microsoft_defender_mcp_server::cli::{MutationCategories, ServerConfig};
 use microsoft_defender_mcp_server::server::{DefenderServer, ForensicsInput};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::ErrorCode;
@@ -41,6 +41,11 @@ fn fixture(package_status: &'static str) -> Router {
         {
             return Json(json!({ "value": format!("{base}/blob/getfile.zip?sig=abc") }))
                 .into_response();
+        }
+        if path
+            == format!("/api/machineactions/{ACTION}/GetLiveResponseResultDownloadLink(index=1)")
+        {
+            return StatusCode::FORBIDDEN.into_response();
         }
         if path == format!("/api/machineactions/{ACTION}") {
             return Json(json!({ "id": ACTION, "status": package_status })).into_response();
@@ -169,6 +174,48 @@ async fn test_download_quarantined_file_names_archive_by_lowercase_sha1() {
     );
     assert_eq!(artifact["sha256"], expected_sha256());
     assert_eq!(artifact["source_sha1"], SHA1.to_ascii_lowercase());
+}
+
+#[tokio::test]
+async fn test_live_response_result_403_names_machine_readwrite_all() {
+    let mock = spawn_mock(fixture("Succeeded")).await;
+    let quarantine = ScratchDir::new("lr-forbidden");
+    let server = test_server(
+        &mock.base_url,
+        ServerConfig {
+            quarantine_dir: quarantine.0.clone(),
+            categories: MutationCategories {
+                live_response: true,
+                ..Default::default()
+            },
+            ..base_config()
+        },
+    );
+
+    for action in ["download_quarantined_file", "live_response_get_result"] {
+        let res = server
+            .defender_forensics(Parameters(ForensicsInput {
+                command_index: Some(1),
+                ..forensics(action)
+            }))
+            .await
+            .expect("tool-level error");
+
+        assert_eq!(res.is_error, Some(true), "{action}: {res:?}");
+        let err = res.structured_content.expect("error body");
+        assert_eq!(err["httpStatus"], 403, "{action}");
+        assert_eq!(
+            err["requiredPermission"], "Machine.ReadWrite.All",
+            "{action}"
+        );
+        assert!(
+            err["error"]
+                .as_str()
+                .unwrap()
+                .contains("Machine.ReadWrite.All"),
+            "{action}: {err}"
+        );
+    }
 }
 
 #[tokio::test]

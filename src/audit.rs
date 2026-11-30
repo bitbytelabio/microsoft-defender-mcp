@@ -42,6 +42,7 @@ pub enum ConfirmationOutcome {
     Declined,
     Unavailable,
     TurnedOff,
+    Exempted,
     NotApplicable,
 }
 
@@ -52,6 +53,7 @@ impl ConfirmationOutcome {
             Self::Declined => "declined",
             Self::Unavailable => "unavailable",
             Self::TurnedOff => "turned_off",
+            Self::Exempted => "exempted",
             Self::NotApplicable => "not_applicable",
         }
     }

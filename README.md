@@ -45,7 +45,7 @@ flowchart TD
 | 4 | `defender_machines` | Read-only | Always | `true` / `false` | `machine_*`, `find_by_tag`, `find_by_ip`, `machine_alerts`, `machine_vulnerabilities`, `machine_missing_kbs`, statistics |
 | 5 | `defender_vulnerabilities` | Read-only | Always | `true` / `false` | `software_*`, `vulnerability_*`, `recommendation_*`, `remediation_*`, `exposure_score` |
 | 6 | `defender_forensics` | Read-only | Always | `true` / `false` | `machine_action_*`, `get_investigation_package_sas_url`, `download_*`, `investigation_*`, `library_file_list`, `live_response_get_result` |
-| 7 | `defender_response` | Mutating | `--enable-live-response` | `false` / `true` | `collect_investigation_package`, `stop_and_quarantine_file`, `live_response_run`, `upload_library_file`, `library_file_delete` |
+| 7 | `defender_response` | Mutating | `--enable-live-response` | `false` / `true` | `collect_investigation_package`, `stop_and_quarantine_file`, `live_response_run`, `upload_library_file`, `run_library_script`, `library_file_delete` |
 | 8 | `defender_device_response` | Mutating | `--enable-device-response` | `false` / `true` | `isolate`, `unisolate`, `restrict_app_execution`, `unrestrict_app_execution`, `run_av_scan`, `start_investigation`, `cancel_machine_action`, `tag_add`, `tag_remove`, `set_device_value`, `offboard` (requires `--enable-offboarding`) |
 | 9 | `defender_indicators` | Mutating | `--enable-indicators` | `false` / `true` | `submit` (create/update), `delete`, `batch_delete` |
 | 10 | `defender_triage` | Mutating | `--enable-triage` | `false` / `false` | `endpoint_alert_update`, `endpoint_alert_batch_update`, `endpoint_alert_comment`, `xdr_alert_update`, `xdr_alert_comment`, `xdr_incident_update`, `xdr_incident_comment` |
@@ -54,7 +54,7 @@ Under `--read-only`, tools 7–10 are hidden from `tools/list` and rejected loca
 
 ### Investigation Skills (MCP Prompts)
 
-The server also publishes five investigation playbooks as MCP prompts (`prompts/list`, `prompts/get`). They render the files of the `defender-hunting` skill (below). Each returns read-only guidance, with KQL, for the tools above. Prompts never call Defender themselves, and they are available in every mode, including `--read-only`. Clients usually surface them as slash commands, for example `/ms_defender:ioc_sweep_skill`.
+The server also publishes six playbooks as MCP prompts (`prompts/list`, `prompts/get`). Five render the files of the `defender-hunting` skill (below) and return read-only guidance, with KQL, for the tools above; `live_response_script_skill` guides a Live Response script run through the gated `defender_response` tool. Prompts never call Defender themselves, and they are available in every mode, including `--read-only`. Clients usually surface them as slash commands, for example `/ms_defender:ioc_sweep_skill`.
 
 | Prompt | Arguments | What it returns |
 |---|---|---|
@@ -63,6 +63,7 @@ The server also publishes five investigation playbooks as MCP prompts (`prompts/
 | `incident_investigation_skill` | `incident_id` (required) | Evidence, device timelines, entry point, scope and report for one XDR incident |
 | `compromised_user_skill` | `account` (required), `lookback` | Alerts, sign-ins, phishing, cloud-app activity (inbox rules, consents, MFA changes) and endpoint logons for one account |
 | `persistence_hunt_skill` | `device`, `lookback` | Run keys, scheduled tasks, services, WMI subscriptions, startup folders and LOLBin abuse, ranked by prevalence |
+| `live_response_script_skill` | `machine_id`, `goal` | Write a script, upload it to the Live Response library, run it with `RunScript` (`run_library_script`), poll the action and fetch the output |
 
 `lookback` takes values such as `24h` or `7d` (default `7d`, at most `30d`). Arguments are validated before they are placed in KQL; a value that does not fit returns `invalid_params`.
 
@@ -156,8 +157,8 @@ The server supports two authentication modes via `--auth-mode <app|user>`:
 - **`defender_forensics`**:
   - `machine_action_list`, `machine_action_get_status`: `Machine.Read.All` (MDE).
   - `get_investigation_package_sas_url`, `download_investigation_package`: `Machine.ReadWrite.All` (MDE).
-  - `download_quarantined_file`: `Machine.ReadWrite.All` / `Machine.LiveResponse` (MDE).
-  - `live_response_get_result`: `Machine.ReadWrite.All` or `Machine.LiveResponse` (MDE; requires Live Response enabled).
+  - `download_quarantined_file`: `Machine.ReadWrite.All` (application) or `Machine.LiveResponse` (delegated) (MDE).
+  - `live_response_get_result`: `Machine.ReadWrite.All` (application) or `Machine.LiveResponse` (delegated) (MDE; requires Live Response enabled).
   - `investigation_list`, `investigation_get`: `Alert.ReadWrite` / `Alert.ReadWrite.All` (MDE).
   - `library_file_list`: `Library.Manage` (MDE).
 - **`defender_response`**:
@@ -165,6 +166,7 @@ The server supports two authentication modes via `--auth-mode <app|user>`:
   - `stop_and_quarantine_file`: `Machine.StopAndQuarantine` (MDE).
   - `live_response_run`: `Machine.LiveResponse` (MDE).
   - `upload_library_file`, `library_file_delete`: `Library.Manage` (MDE).
+  - `run_library_script`: `Library.Manage` and `Machine.LiveResponse` (MDE).
 - **`defender_device_response`**:
   - `isolate`, `unisolate`: `Machine.Isolate` (MDE).
   - `restrict_app_execution`, `unrestrict_app_execution`: `Machine.RestrictExecution` (MDE).
@@ -253,6 +255,7 @@ Credentials come from environment variables. Every server option is a CLI flag w
 | `--enable-indicators` | `DEFENDER_ENABLE_INDICATORS` | `false` | Enable `defender_indicators` (submit, delete, batch_delete custom indicators). |
 | `--enable-triage` | `DEFENDER_ENABLE_TRIAGE` | `false` | Enable `defender_triage` (alert and incident updates and comments). |
 | `--disable-human-confirmation` | `DEFENDER_DISABLE_HUMAN_CONFIRMATION` | `false` | Skip interactive human confirmation prompt for destructive actions. Prints a startup warning and marks audit logs `turned_off`. |
+| `--no-confirm-actions` | `DEFENDER_NO_CONFIRM_ACTIONS` | (none) | Comma-separated `tool.action` entries (e.g. `defender_response.live_response_run`) that run without the confirmation prompt. Destructive tools only; `offboard` cannot be listed. Prints a startup note and marks audit logs `exempted`. |
 | `--audit-log <PATH>` | `DEFENDER_AUDIT_LOG` | *(per-user state dir)* | Path of the append-only JSON Lines mutation audit file. |
 | `--auth-mode <app\|user>` | `DEFENDER_AUTH_MODE` | `app` | Authentication mode: `app` (client credentials) or `user` (delegated sign-in). |
 | `--sign-in-flow <auto\|browser\|device-code>` | `DEFENDER_SIGN_IN_FLOW` | `auto` | Sign-in flow when `--auth-mode user` is selected. |
@@ -398,6 +401,7 @@ Every destructive tool action requires explicit operator approval before dispatc
 - **Interaction Protocol**: The first `tools/call` returns an MCP 2026-07-28 `input_required` result: a form elicitation (key `confirm`) displaying the tool, action, target identifiers, and justification reason, and a sealed `requestState`. The client shows the form and retries the same call with `inputResponses.confirm` and the `requestState`. Only an explicit user acceptance (`confirm: true`) proceeds. The state is bound to that attempt's tool, action, full arguments, targets, justification and identity, and confirms one call only.
 - **Failure Handling**: If the MCP client does not declare form elicitation, or the user declines or cancels, the call is rejected locally. So is a retry whose arguments differ from the confirmed ones, or whose `requestState` is forged, expired (300 s), already used, or was issued before a server restart (the signing key lives in memory). Clients must support 2026-07-28 MRTR form elicitation.
 - **Automated Pipelines**: To run without human prompts in trusted automation, pass `--disable-human-confirmation` (`DEFENDER_DISABLE_HUMAN_CONFIRMATION=true`). A startup warning is printed to `stderr` and audit records record `confirmation: "turned_off"`.
+- **Per-Action Exemptions**: To skip the prompt only for specific actions, list them with `--no-confirm-actions tool.action,...` (`DEFENDER_NO_CONFIRM_ACTIONS`), e.g. `defender_response.run_library_script`. Entries are validated at startup; `defender_triage` actions and `offboard` are rejected. Exempted calls are still validated and audited, with `confirmation: "exempted"`.
 
 ---
 
@@ -492,7 +496,9 @@ Lists installed software applications and versions discovered on an enrolled end
 ### 4. Live Response: Script Upload & Session (Gated Mutation)
 
 > **Human Authorization Required:**
-> `defender_response` is listed only with `--enable-live-response` (`DEFENDER_ENABLE_LIVE_RESPONSE=true`). Each call asks the human user to confirm through an MCP elicitation prompt unless the server runs with `--disable-human-confirmation`.
+> `defender_response` is listed only with `--enable-live-response` (`DEFENDER_ENABLE_LIVE_RESPONSE=true`). Each call asks the human user to confirm through an MCP elicitation prompt unless the server runs with `--disable-human-confirmation` or lists the action in `--no-confirm-actions`.
+
+Steps A and B can be one call: action `run_library_script` takes `machine_id`, `file_name`, `file_content`, optional `script_args`, `description` (defaults to `comment`), `parameters_description`, `override_if_exists`, and `comment`. It uploads the script, then runs it with `RunScript` after a single confirmation, and returns `machineAction`, `libraryFile`, and `poll_with`. If the upload succeeds but the run fails, the error carries `libraryFileUploaded`; retry with `live_response_run` instead of uploading again. The `live_response_script_skill` prompt walks an agent through the whole flow.
 
 #### Step A: Upload File to Library (`defender_response`, action `upload_library_file`)
 Uploads a script to the shared Defender for Endpoint Live Response library.

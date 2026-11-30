@@ -140,7 +140,7 @@ pub fn category_disabled(flag: &str) -> CallToolResult {
 /// Build a structured error when confirmation prompt cannot be shown.
 pub fn confirmation_unavailable() -> CallToolResult {
     CallToolResult::structured_error(json!({
-        "error": "The client cannot show confirmation prompts (it did not declare the elicitation capability with form mode). To run destructive tools without confirmation in trusted automation, start the server with --disable-human-confirmation.",
+        "error": "The client cannot show confirmation prompts (it did not declare the elicitation capability with form mode). To run specific destructive actions without confirmation, list them with --no-confirm-actions tool.action (e.g. defender_response.live_response_run); --disable-human-confirmation turns confirmation off for every destructive action.",
         "code": "confirmation_unavailable"
     }))
 }
@@ -208,6 +208,45 @@ pub fn package_not_ready(status: &str) -> CallToolResult {
         "httpStatus": 404,
         "status": status,
     }))
+}
+
+/// HTTP 403 from `GetLiveResponseResultDownloadLink` under app auth: Microsoft requires the
+/// application permission Machine.ReadWrite.All; Machine.LiveResponse only runs sessions.
+pub fn live_response_result_forbidden(context: &str) -> CallToolResult {
+    CallToolResult::structured_error(json!({
+        "error": format!("Permission denied for: {context}. Live Response results need the application permission Machine.ReadWrite.All (WindowsDefenderATP API, admin consent); Machine.LiveResponse runs Live Response but cannot fetch its results."),
+        "httpStatus": 403,
+        "requiredPermission": "Machine.ReadWrite.All",
+    }))
+}
+
+/// `run_library_script` uploaded the script but the Live Response run failed: the library now
+/// holds the file, so the error says so and keeps the run's `httpStatus` for the audit record.
+pub fn script_run_failed_after_upload(
+    file_name: &str,
+    run_error: &CallToolResult,
+) -> CallToolResult {
+    let structured = run_error.structured_content.as_ref();
+    let cause = structured
+        .and_then(|v| v.get("error"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            run_error
+                .content
+                .first()
+                .and_then(|c| c.as_text())
+                .map(|t| t.text.clone())
+        })
+        .unwrap_or_else(|| "upstream error".to_string());
+    let mut body = json!({
+        "error": format!("Library file '{file_name}' was uploaded, but the Live Response run failed: {cause}. Retry with defender_response live_response_run (RunScript ScriptName={file_name}) instead of uploading again."),
+        "libraryFileUploaded": file_name,
+    });
+    if let Some(status) = structured.and_then(|v| v.get("httpStatus")) {
+        body["httpStatus"] = status.clone();
+    }
+    CallToolResult::structured_error(body)
 }
 
 /// Build a tool-level error for artifact download and staging filesystem failures.

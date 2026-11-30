@@ -12,8 +12,8 @@ use crate::constants::{
     DEFAULT_BIND_ADDRESS, DEFAULT_QUARANTINE_DIR, ENV_ALLOWED_HOSTS, ENV_AUDIT_LOG, ENV_AUTH_MODE,
     ENV_BIND_ADDRESS, ENV_CLIENT_ID, ENV_CLIENT_SECRET, ENV_DEVICE_RESPONSE_ENABLED,
     ENV_DISABLE_HUMAN_CONFIRMATION, ENV_INDICATORS_ENABLED, ENV_LIVE_RESPONSE_ALLOWED_COMMANDS,
-    ENV_LIVE_RESPONSE_ENABLED, ENV_OFFBOARDING_ENABLED, ENV_QUARANTINE_DIR, ENV_READ_ONLY,
-    ENV_SIGN_IN_FLOW, ENV_TENANT_ID, ENV_TRANSPORT, ENV_TRIAGE_ENABLED,
+    ENV_LIVE_RESPONSE_ENABLED, ENV_NO_CONFIRM_ACTIONS, ENV_OFFBOARDING_ENABLED, ENV_QUARANTINE_DIR,
+    ENV_READ_ONLY, ENV_SIGN_IN_FLOW, ENV_TENANT_ID, ENV_TRANSPORT, ENV_TRIAGE_ENABLED,
 };
 
 /// MCP transport.
@@ -159,6 +159,78 @@ impl MutatingTool {
             Self::Triage => "--enable-triage",
         }
     }
+
+    /// Every action this tool dispatches.
+    pub fn actions(&self) -> &'static [&'static str] {
+        match self {
+            Self::Response => crate::server::RESPONSE_ACTIONS,
+            Self::DeviceResponse => crate::server::DEVICE_RESPONSE_ACTIONS,
+            Self::Indicators => crate::server::INDICATORS_ACTIONS,
+            Self::Triage => crate::server::TRIAGE_ACTIONS,
+        }
+    }
+}
+
+/// One `--no-confirm-actions` entry: a destructive action that skips the confirmation prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfirmExemption {
+    pub tool: MutatingTool,
+    pub action: &'static str,
+}
+
+impl std::fmt::Display for ConfirmExemption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.tool.name(), self.action)
+    }
+}
+
+/// Parses `tool.action` (e.g. `defender_response.live_response_run`).
+pub fn parse_confirm_exemption(s: &str) -> Result<ConfirmExemption, String> {
+    let (tool_name, action) = s
+        .trim()
+        .split_once('.')
+        .filter(|(tool, action)| !tool.is_empty() && !action.is_empty())
+        .ok_or_else(|| {
+            "expected tool.action, e.g. defender_response.live_response_run".to_string()
+        })?;
+    let tool = MutatingTool::from_name(tool_name).ok_or_else(|| {
+        format!(
+            "unknown tool '{tool_name}'; one of: defender_response, defender_device_response, defender_indicators"
+        )
+    })?;
+    if tool == MutatingTool::Triage {
+        return Err("defender_triage actions never ask for confirmation".to_string());
+    }
+    if action == "offboard" {
+        return Err("offboard is irreversible and always asks for confirmation".to_string());
+    }
+    let actions = tool.actions();
+    let action = actions
+        .iter()
+        .copied()
+        .find(|a| *a == action)
+        .ok_or_else(|| {
+            format!(
+                "unknown action '{action}' for {}; one of: {}",
+                tool.name(),
+                actions.join(", ")
+            )
+        })?;
+    Ok(ConfirmExemption { tool, action })
+}
+
+/// One `--no-confirm-actions` value: comma-separated entries; empty entries are ignored so an
+/// empty variable or a trailing comma means "none".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmExemptions(pub Vec<ConfirmExemption>);
+
+/// Parses a comma-separated `tool.action` list with [`parse_confirm_exemption`].
+pub fn parse_confirm_exemptions(s: &str) -> Result<ConfirmExemptions, String> {
+    s.split(',')
+        .filter(|entry| !entry.trim().is_empty())
+        .map(parse_confirm_exemption)
+        .collect::<Result<_, _>>()
+        .map(ConfirmExemptions)
 }
 
 /// Effective mutation categories profile.
@@ -275,6 +347,10 @@ pub struct Cli {
     #[arg(long, env = ENV_DISABLE_HUMAN_CONFIRMATION)]
     pub disable_human_confirmation: bool,
 
+    /// Destructive actions (`tool.action`, comma-separated) that run without the confirmation prompt; still audited as `exempted`
+    #[arg(long, env = ENV_NO_CONFIRM_ACTIONS, value_parser = parse_confirm_exemptions)]
+    pub no_confirm_actions: Vec<ConfirmExemptions>,
+
     /// Path to append-only JSON Lines audit file
     #[arg(long, env = ENV_AUDIT_LOG)]
     pub audit_log: Option<PathBuf>,
@@ -307,6 +383,7 @@ pub struct ServerConfig {
     pub quarantine_dir: PathBuf,
     pub audit_log: AuditLogSetting,
     pub confirm_destructive: bool,
+    pub no_confirm_actions: Vec<ConfirmExemption>,
     pub auth: AuthConfig,
 }
 
@@ -353,6 +430,11 @@ impl ServerConfig {
             quarantine_dir: cli.quarantine_dir,
             audit_log,
             confirm_destructive: !cli.disable_human_confirmation,
+            no_confirm_actions: cli
+                .no_confirm_actions
+                .into_iter()
+                .flat_map(|list| list.0)
+                .collect(),
             auth,
         }
     }
@@ -485,6 +567,7 @@ mod tests {
             enable_indicators: false,
             enable_triage: false,
             disable_human_confirmation: true,
+            no_confirm_actions: vec![],
             audit_log: Some(PathBuf::from("/custom/audit.jsonl")),
             auth_mode: AuthMode::App,
             sign_in_flow: None,

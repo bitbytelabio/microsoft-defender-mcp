@@ -41,6 +41,7 @@ async fn test_token_refresh_single_flight_and_session_expired() {
             std::path::PathBuf::from("./audit.jsonl"),
         ),
         confirm_destructive: false,
+        no_confirm_actions: Vec::new(),
         auth: AuthConfig::User {
             flow: SignInFlow::Browser,
         },

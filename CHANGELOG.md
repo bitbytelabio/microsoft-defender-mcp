@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-11-30
+
+### Added
+
+- `defender_response` action `run_library_script`: uploads a script to the Live Response library and runs it with `RunScript` in one call (`script_args` become the `Args` parameter). If the upload succeeds but the run fails, the error says the file is already in the library and how to rerun it.
+- `--no-confirm-actions` / `DEFENDER_NO_CONFIRM_ACTIONS`: comma-separated `tool.action` entries (e.g. `defender_response.live_response_run`) that skip human confirmation; the audit log records them as `exempted`.
+- Prompt `live_response_script_skill`: playbook to write, upload, run and read the output of a Live Response script.
+
+### Changed
+
+- A 403 from `live_response_get_result` explains that results need the application permission `Machine.ReadWrite.All`; the docs distinguish it from the delegated `Machine.LiveResponse` scope.
+
 ## [3.0.1] - 2026-11-30
 
 ### Fixed

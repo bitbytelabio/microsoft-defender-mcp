@@ -9,11 +9,12 @@ use common::McpProcess;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-const SKILLS: [&str; 5] = [
+const SKILLS: [&str; 6] = [
     "compromised_user_skill",
     "incident_investigation_skill",
     "ioc_sweep_skill",
     "kql_hunting_skill",
+    "live_response_script_skill",
     "persistence_hunt_skill",
 ];
 
@@ -93,6 +94,34 @@ fn test_kql_hunting_skill_needs_no_arguments() {
     let mut server = McpProcess::start(&[], &[]);
     let resp = server.request("prompts/get", json!({ "name": "kql_hunting_skill" }));
     assert!(prompt_text(&resp).contains("DeviceProcessEvents"));
+    assert!(server.shutdown().success());
+}
+
+#[test]
+fn test_live_response_script_skill_fills_machine_id_and_rejects_bad_ids() {
+    let machine = "1e5bc9d7e413ddd7902c2932e418702b84d0cc07";
+    let mut server = McpProcess::start(&[], &[]);
+    let resp = server.request(
+        "prompts/get",
+        json!({ "name": "live_response_script_skill", "arguments": { "machine_id": machine, "goal": "list autoruns" } }),
+    );
+    let text = prompt_text(&resp);
+    assert!(
+        text.contains("\"action\": \"run_library_script\""),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("\"machine_id\": \"{machine}\"")),
+        "{text}"
+    );
+    assert!(!text.contains("<machine id>"), "{text}");
+    assert!(text.contains("list autoruns"), "{text}");
+
+    let resp = server.request(
+        "prompts/get",
+        json!({ "name": "live_response_script_skill", "arguments": { "machine_id": "host01\" }" } }),
+    );
+    assert!(resp["error"].is_object(), "{resp}");
     assert!(server.shutdown().success());
 }
 

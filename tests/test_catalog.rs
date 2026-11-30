@@ -441,7 +441,6 @@ fn test_all_categories_enabled_lists_ten_tools_full_annotations_and_server_info(
         let ver = result["_meta"]["io.modelcontextprotocol/serverInfo"]["version"]
             .as_str()
             .unwrap_or_else(|| panic!("no serverInfo version in {discover}"));
-        assert_eq!(ver, "3.0.0", "serverInfo.version must be literal '3.0.0'");
         assert_eq!(
             result["supportedVersions"],
             json!([

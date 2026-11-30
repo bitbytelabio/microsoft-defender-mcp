@@ -33,6 +33,7 @@ fn test_help_lists_all_new_flags_and_env_vars_and_no_tool_mode() {
         "--enable-indicators",
         "--enable-triage",
         "--disable-human-confirmation",
+        "--no-confirm-actions",
         "--audit-log",
         "--auth-mode",
         "--sign-in-flow",
@@ -50,6 +51,7 @@ fn test_help_lists_all_new_flags_and_env_vars_and_no_tool_mode() {
         "DEFENDER_ENABLE_INDICATORS",
         "DEFENDER_ENABLE_TRIAGE",
         "DEFENDER_DISABLE_HUMAN_CONFIRMATION",
+        "DEFENDER_NO_CONFIRM_ACTIONS",
         "DEFENDER_AUDIT_LOG",
         "DEFENDER_AUTH_MODE",
         "DEFENDER_SIGN_IN_FLOW",
@@ -233,6 +235,62 @@ fn test_allowed_commands_are_trimmed_and_split() {
         config.live_response_allowed_commands,
         Some(vec!["GetFile".to_string(), "RunScript".to_string()])
     );
+}
+
+#[test]
+fn test_no_confirm_actions_rejects_invalid_entries() {
+    for entry in [
+        "defender_response.nope",
+        "defender_triage.xdr_alert_update",
+        "defender_device_response.offboard",
+        "live_response_run",
+    ] {
+        assert!(
+            Cli::try_parse_from([
+                "microsoft-defender-mcp-server",
+                "--no-confirm-actions",
+                entry
+            ])
+            .is_err(),
+            "{entry} must be rejected"
+        );
+    }
+
+    let cli = Cli::try_parse_from([
+        "microsoft-defender-mcp-server",
+        "--no-confirm-actions",
+        "defender_response.live_response_run,defender_indicators.submit",
+    ])
+    .expect("parse flags");
+    let config = ServerConfig::from_cli(cli);
+    let entries: Vec<String> = config
+        .no_confirm_actions
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            "defender_response.live_response_run",
+            "defender_indicators.submit"
+        ]
+    );
+
+    // An empty value or a trailing comma means "no exemptions", not a startup error.
+    for (value, expected) in [
+        ("", 0),
+        (" , ", 0),
+        ("defender_response.live_response_run,", 1),
+    ] {
+        let cli = Cli::try_parse_from([
+            "microsoft-defender-mcp-server",
+            "--no-confirm-actions",
+            value,
+        ])
+        .unwrap_or_else(|e| panic!("{value:?} must parse: {e}"));
+        let config = ServerConfig::from_cli(cli);
+        assert_eq!(config.no_confirm_actions.len(), expected, "{value:?}");
+    }
 }
 
 /// Resolve the default audit path against a fixed set of environment values.

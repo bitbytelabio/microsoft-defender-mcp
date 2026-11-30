@@ -472,6 +472,206 @@ async fn test_confirm_disabled_runs_action_prints_warning_and_records_turned_off
     }
 }
 
+#[tokio::test]
+async fn test_no_confirm_actions_runs_exempt_action_without_elicitation() {
+    let mock = spawn_mock(create_upstream_app()).await;
+    let scratch = ScratchDir::new("confirm-exempt");
+    let audit_file = scratch.0.join("audit.jsonl");
+
+    // Client without elicitation capability: only the listed action may run.
+    let mut proc = McpProcess::start(
+        &[
+            "--enable-live-response",
+            "--no-confirm-actions",
+            "defender_response.collect_investigation_package",
+            "--audit-log",
+            audit_file.to_str().unwrap(),
+        ],
+        &[
+            ("DEFENDER_ENDPOINT_BASE_URL", &mock.base_url),
+            ("DEFENDER_AUTHORITY_BASE_URL", &mock.base_url),
+        ],
+    );
+
+    let res = proc.call_tool("defender_response", collect_args());
+    assert_ne!(res["result"]["isError"], json!(true), "{res:?}");
+    assert_eq!(res["result"]["structuredContent"]["id"], ACTION_ID);
+    mock.assert_hits(
+        &format!("/api/machines/{MACHINE}/collectInvestigationPackage"),
+        1,
+    );
+
+    let res = proc.call_tool(
+        "defender_response",
+        json!({ "action": "upload_library_file", "file_name": "tool.ps1", "file_content": "Write-Host ok", "description": "Incident 4124 helper script" }),
+    );
+    assert_eq!(
+        res["result"]["structuredContent"]["code"],
+        json!("confirmation_unavailable"),
+        "{res}"
+    );
+    mock.assert_hits("/api/libraryfiles", 0);
+
+    let stderr = proc.captured_stderr();
+    assert!(
+        stderr.contains(
+            "NOTE: human confirmation is skipped for: defender_response.collect_investigation_package"
+        ),
+        "expected startup NOTE on stderr: {stderr}"
+    );
+    assert!(proc.shutdown().success());
+
+    let records = read_audit_records(&audit_file);
+    let collect: Vec<_> = records
+        .iter()
+        .filter(|r| r["action"] == "collect_investigation_package")
+        .collect();
+    assert_eq!(collect.len(), 2, "intent and outcome: {records:?}");
+    for rec in collect {
+        assert_eq!(rec["confirmation"], "exempted");
+    }
+    let upload: Vec<_> = records
+        .iter()
+        .filter(|r| r["action"] == "upload_library_file")
+        .collect();
+    assert_eq!(upload.len(), 1, "{records:?}");
+    assert_eq!(upload[0]["confirmation"], "unavailable");
+}
+
+/// Upstream for `run_library_script`: the library upload succeeds; `runliveresponse` answers
+/// `run_status`, and only accepts one RunScript of `tool.ps1` with `-Days 7`.
+fn library_script_app(run_status: axum::http::StatusCode) -> axum::Router {
+    axum::Router::new().fallback(move |req: axum::extract::Request| async move {
+        let path = req.uri().path().to_string();
+        if path.ends_with("/oauth2/v2.0/token") {
+            return axum::Json(json!({
+                "token_type": "Bearer",
+                "access_token": SENTINEL_APP_TOKEN,
+                "expires_in": 3600
+            }))
+            .into_response();
+        }
+        if path == "/api/libraryfiles" {
+            return axum::Json(json!({ "fileName": "tool.ps1" })).into_response();
+        }
+        if path == format!("/api/machines/{MACHINE}/runliveresponse") {
+            let body = axum::body::to_bytes(req.into_body(), usize::MAX)
+                .await
+                .expect("request body");
+            let body: Value = serde_json::from_slice(&body).expect("JSON body");
+            let expected = json!([{ "type": "RunScript", "params": [
+                { "key": "ScriptName", "value": "tool.ps1" },
+                { "key": "Args", "value": "-Days 7" }
+            ] }]);
+            if body["Commands"] != expected || body["Comment"] != COMMENT {
+                return axum::http::StatusCode::IM_A_TEAPOT.into_response();
+            }
+            if !run_status.is_success() {
+                return (
+                    run_status,
+                    axum::Json(json!({ "error": { "message": "device offline" } })),
+                )
+                    .into_response();
+            }
+            return axum::Json(
+                json!({ "id": ACTION_ID, "status": "Pending", "type": "LiveResponse" }),
+            )
+            .into_response();
+        }
+        axum::http::StatusCode::NOT_FOUND.into_response()
+    })
+}
+
+fn run_library_script_args() -> Value {
+    json!({
+        "action": "run_library_script",
+        "machine_id": MACHINE,
+        "file_name": "tool.ps1",
+        "file_content": "param([int]$Days) Write-Host $Days",
+        "script_args": "-Days 7",
+        "comment": COMMENT,
+    })
+}
+
+#[tokio::test]
+async fn test_run_library_script_uploads_then_runs_after_one_confirmation() {
+    let mock = spawn_mock(library_script_app(axum::http::StatusCode::OK)).await;
+    let scratch = ScratchDir::new("run-library-script");
+    let audit_file = scratch.0.join("audit.jsonl");
+
+    let mut proc = McpProcess::initialize_with_elicitation(
+        &[
+            "--enable-live-response",
+            "--audit-log",
+            audit_file.to_str().unwrap(),
+        ],
+        &[
+            ("DEFENDER_ENDPOINT_BASE_URL", &mock.base_url),
+            ("DEFENDER_AUTHORITY_BASE_URL", &mock.base_url),
+        ],
+        ElicitationResponse::AcceptConfirm,
+    );
+
+    let res = proc.call_tool("defender_response", run_library_script_args());
+    assert_ne!(res["result"]["isError"], json!(true), "{res}");
+    let content = &res["result"]["structuredContent"];
+    assert_eq!(content["machineAction"]["id"], ACTION_ID);
+    assert_eq!(content["libraryFile"]["fileName"], "tool.ps1");
+    assert_eq!(content["poll_with"]["action_id"], ACTION_ID);
+    mock.assert_hits("/api/libraryfiles", 1);
+    mock.assert_hits(&format!("/api/machines/{MACHINE}/runliveresponse"), 1);
+    assert_eq!(proc.recorded_elicitations().len(), 1);
+    assert!(proc.shutdown().success());
+
+    let records = read_audit_records(&audit_file);
+    assert_eq!(records.len(), 2, "intent and outcome: {records:?}");
+    assert_eq!(records[1]["action"], "run_library_script");
+    assert_eq!(records[1]["confirmation"], "accepted");
+    assert_eq!(records[1]["result"]["kind"], "submitted");
+    assert_eq!(records[1]["result"]["tracking_id"], ACTION_ID);
+}
+
+#[tokio::test]
+async fn test_run_library_script_reports_uploaded_file_when_run_fails() {
+    let mock = spawn_mock(library_script_app(axum::http::StatusCode::BAD_REQUEST)).await;
+    let scratch = ScratchDir::new("run-library-script-fail");
+    let audit_file = scratch.0.join("audit.jsonl");
+
+    let mut proc = McpProcess::start(
+        &[
+            "--enable-live-response",
+            "--no-confirm-actions",
+            "defender_response.run_library_script",
+            "--audit-log",
+            audit_file.to_str().unwrap(),
+        ],
+        &[
+            ("DEFENDER_ENDPOINT_BASE_URL", &mock.base_url),
+            ("DEFENDER_AUTHORITY_BASE_URL", &mock.base_url),
+        ],
+    );
+
+    let res = proc.call_tool("defender_response", run_library_script_args());
+    assert_eq!(res["result"]["isError"], json!(true), "{res}");
+    let content = &res["result"]["structuredContent"];
+    assert_eq!(content["libraryFileUploaded"], "tool.ps1", "{content}");
+    assert_eq!(content["httpStatus"], 400, "{content}");
+    mock.assert_hits("/api/libraryfiles", 1);
+    assert!(proc.shutdown().success());
+
+    let records = read_audit_records(&audit_file);
+    let outcome = records.last().expect("outcome record");
+    assert_eq!(outcome["confirmation"], "exempted");
+    assert_eq!(outcome["result"]["kind"], "upstream_error");
+    assert!(
+        outcome["result"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("was uploaded"),
+        "{outcome}"
+    );
+}
+
 // =========================================================================
 // Group 2: gate_ (Q7)
 // =========================================================================
@@ -1408,9 +1608,9 @@ async fn test_triage_no_elicitation_audit_not_applicable_upstream_omits_justific
 // T062: Credential-Exclusion Sweep (SC-006, SC-011)
 // =========================================================================
 
-fn all_26_mutating_actions() -> Vec<(&'static str, &'static str, Value, Value)> {
+fn all_mutating_actions() -> Vec<(&'static str, &'static str, Value, Value)> {
     vec![
-        // defender_response (5)
+        // defender_response (6)
         (
             "defender_response",
             "collect_investigation_package",
@@ -1434,6 +1634,12 @@ fn all_26_mutating_actions() -> Vec<(&'static str, &'static str, Value, Value)> 
             "upload_library_file",
             json!({ "action": "upload_library_file", "file_name": "tool.ps1", "file_content": "V3JpdGUtSG9zdA==", "description": "script", "comment": COMMENT }),
             json!({ "action": "upload_library_file", "file_name": "tool.ps1", "file_content": "V3JpdGUtSG9zdA==", "description": "script", "comment": "short" }),
+        ),
+        (
+            "defender_response",
+            "run_library_script",
+            json!({ "action": "run_library_script", "machine_id": MACHINE, "file_name": "tool.ps1", "file_content": "Write-Host ok", "script_args": "-Days 7", "comment": COMMENT }),
+            json!({ "action": "run_library_script", "machine_id": MACHINE, "file_name": "tool.ps1", "file_content": "Write-Host ok", "comment": "short" }),
         ),
         (
             "defender_response",
@@ -1600,10 +1806,10 @@ async fn test_credential_exclusion_sweep() {
         ("GRAPH_BASE_URL", upstream_mock.base_url.as_str()),
     ];
 
-    let actions = all_26_mutating_actions();
+    let actions = all_mutating_actions();
     let mut combined_stderr = String::new();
 
-    // 1. Mode: accepted (all 26 succeed)
+    // 1. Mode: accepted (every action succeeds)
     {
         let mut proc = McpProcess::initialize_with_elicitation(
             all_flags,
@@ -1622,7 +1828,7 @@ async fn test_credential_exclusion_sweep() {
         assert!(proc.shutdown().success());
     }
 
-    // 2. Mode: declined (19 destructive fail with not_confirmed, 7 triage proceed)
+    // 2. Mode: declined (destructive actions fail with not_confirmed, triage proceeds)
     {
         let mut proc =
             McpProcess::initialize_with_elicitation(all_flags, envs, ElicitationResponse::Decline);
@@ -1650,7 +1856,7 @@ async fn test_credential_exclusion_sweep() {
         assert!(proc.shutdown().success());
     }
 
-    // 3. Mode: rejected (all 26 fail locally due to validation error before network)
+    // 3. Mode: rejected (every action fails locally due to validation error before network)
     {
         let mut proc = McpProcess::initialize_with_elicitation(
             all_flags,
@@ -1669,7 +1875,7 @@ async fn test_credential_exclusion_sweep() {
         assert!(proc.shutdown().success());
     }
 
-    // 4. Mode: confirmation unavailable (19 destructive fail with confirmation_unavailable, 7 triage proceed)
+    // 4. Mode: confirmation unavailable (destructive actions fail with confirmation_unavailable, triage proceeds)
     {
         let mut proc = McpProcess::start(all_flags, envs);
         for (tool, action, valid_args, _) in &actions {

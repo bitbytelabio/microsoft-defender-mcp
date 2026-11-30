@@ -84,6 +84,9 @@ pub const ENV_TRIAGE_ENABLED: &str = "DEFENDER_ENABLE_TRIAGE";
 /// Turns off the human-confirmation prompt for destructive actions.
 pub const ENV_DISABLE_HUMAN_CONFIRMATION: &str = "DEFENDER_DISABLE_HUMAN_CONFIRMATION";
 
+/// Destructive `tool.action` entries that skip the human-confirmation prompt (comma-separated).
+pub const ENV_NO_CONFIRM_ACTIONS: &str = "DEFENDER_NO_CONFIRM_ACTIONS";
+
 /// Path of the append-only JSON Lines audit log.
 pub const ENV_AUDIT_LOG: &str = "DEFENDER_AUDIT_LOG";
 

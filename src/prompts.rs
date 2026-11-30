@@ -5,6 +5,8 @@
 //! inputs validated and, for indicator sweeps, classified and rendered into ready-to-run KQL `let`
 //! lists. Prompts never call Defender themselves: the agent follows the playbook with the read-only
 //! domain tools (`defender_hunting`, `defender_incidents_alerts`, `defender_machines`, `defender_ti`).
+//! The exception is `live_response_script_skill`, a response playbook for the gated
+//! `defender_response` tool, rendered from `src/skills/live-response-script.md`.
 
 use std::net::IpAddr;
 
@@ -25,6 +27,9 @@ const DEFAULT_LOOKBACK: &str = "7d";
 const MAX_LOOKBACK_HOURS: u32 = 30 * 24;
 const MAX_INDICATORS: usize = 500;
 const MAX_TEXT: usize = 2000;
+
+/// Live Response script playbook. Not part of the read-only `defender-hunting` skill.
+const LIVE_RESPONSE_SCRIPT: &str = include_str!("skills/live-response-script.md");
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct KqlHuntingArgs {
@@ -60,6 +65,14 @@ pub struct PersistenceHuntArgs {
     pub device: Option<String>,
     /// Look-back window such as 24h, 7d or 30d (default 7d, maximum 30d).
     pub lookback: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct LiveResponseScriptArgs {
+    /// 40-hex Defender machine ID of the target device (optional).
+    pub machine_id: Option<String>,
+    /// What the script should collect or do, in plain words (optional).
+    pub goal: Option<String>,
 }
 
 #[prompt_router(router = "skill_prompt_router", vis = "pub(crate)")]
@@ -178,6 +191,27 @@ impl DefenderServer {
                 inputs.push(("Device", device));
             }
             None => inputs.push(("Device", "all devices".to_string())),
+        }
+        Ok(render(&body, &inputs, None))
+    }
+
+    #[prompt(
+        name = "live_response_script_skill",
+        description = "Run a custom script on one device with Live Response: write it, upload it to the library, run it with RunScript (defender_response run_library_script), poll the action and fetch the output. Needs --enable-live-response. Optional: machine_id, goal."
+    )]
+    pub async fn live_response_script_skill(
+        &self,
+        Parameters(args): Parameters<LiveResponseScriptArgs>,
+    ) -> Result<Vec<PromptMessage>, McpError> {
+        let mut body = LIVE_RESPONSE_SCRIPT.to_string();
+        let mut inputs = Vec::new();
+        if let Some(machine_id) = non_empty(args.machine_id) {
+            let machine_id = crate::validation::validate_machine_id(&machine_id)?.to_string();
+            body = body.replace("<machine id>", &machine_id);
+            inputs.push(("Machine ID", machine_id));
+        }
+        if let Some(goal) = non_empty(args.goal) {
+            inputs.push(("Script goal", free_text("goal", &goal)?));
         }
         Ok(render(&body, &inputs, None))
     }

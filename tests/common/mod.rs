@@ -162,6 +162,7 @@ pub fn base_config() -> ServerConfig {
         quarantine_dir: PathBuf::from("./quarantine_artifacts"),
         audit_log: AuditLogSetting::Explicit(audit_path),
         confirm_destructive: true,
+        no_confirm_actions: Vec::new(),
         auth: AuthConfig::App,
     }
 }
